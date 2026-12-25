@@ -34,6 +34,7 @@ jobs:
             artifact: veil-linux-aarch64
             bin: veil
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -1,6 +1,6 @@
 [package]
 name = "veil"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Zero-Docker credential-blinding sandbox and domain-locked egress proxy for AI coding agents"
 license = "MIT"

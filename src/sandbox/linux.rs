@@ -74,8 +74,8 @@ struct RLimit {
 
 extern "C" {
     fn syscall(num: c_long, ...) -> c_long;
-    fn prctl(option: c_int, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> c_int;
-    fn open(path: *const c_char, flags: c_int) -> c_int;
+    fn prctl(option: c_int, ...) -> c_int;
+    fn open(path: *const c_char, flags: c_int, ...) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn setrlimit(resource: c_int, rlim: *const RLimit) -> c_int;
 }
@@ -146,7 +146,7 @@ pub fn spawn_and_wait(spec: &SpawnSpec) -> Result<i32> {
                 }
 
                 // Always drop privilege escalation.
-                if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                if prctl(PR_SET_NO_NEW_PRIVS, 1u64, 0u64, 0u64, 0u64) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
 

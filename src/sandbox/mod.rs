@@ -52,7 +52,7 @@ pub struct SpawnSpec {
     pub env: BTreeMap<String, String>,
     pub max_memory_mb: Option<u64>,
     pub max_processes: Option<u32>,
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub deny_paths: Vec<PathBuf>,
     #[cfg_attr(windows, allow(dead_code))]
     pub extra_read_paths: Vec<PathBuf>,
