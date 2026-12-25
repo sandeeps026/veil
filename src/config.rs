@@ -317,6 +317,80 @@ pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Automatically allow required API domains for known AI coding agents so
+/// `veil claude`, `veil codex`, `veil gemini`, etc. work with zero flags.
+/// Unknown/attacker domains remain blocked (HTTP 403) and secret-domain locks stay enforced.
+pub fn agent_preset_for_command(program: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let name = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base);
+
+    match name {
+        "claude" | "claude-code" => Some((
+            "claude",
+            &[
+                "api.anthropic.com",
+                "*.anthropic.com",
+                "claude.ai",
+                "*.claude.ai",
+                "console.anthropic.com",
+                "statsig.anthropic.com",
+            ],
+        )),
+        "codex" => Some((
+            "codex",
+            &[
+                "api.openai.com",
+                "*.openai.com",
+                "chatgpt.com",
+                "*.chatgpt.com",
+                "auth.openai.com",
+                "*.oaistatic.com",
+                "*.oaiusercontent.com",
+            ],
+        )),
+        "gemini" => Some((
+            "gemini",
+            &[
+                "generativelanguage.googleapis.com",
+                "*.googleapis.com",
+                "accounts.google.com",
+                "oauth2.googleapis.com",
+            ],
+        )),
+        "aider" => Some((
+            "aider",
+            &[
+                "api.openai.com",
+                "api.anthropic.com",
+                "openrouter.ai",
+                "api.deepseek.com",
+            ],
+        )),
+        "opencode" => Some((
+            "opencode",
+            &[
+                "api.openai.com",
+                "api.anthropic.com",
+                "openrouter.ai",
+                "generativelanguage.googleapis.com",
+            ],
+        )),
+        "goose" => Some((
+            "goose",
+            &["api.openai.com", "api.anthropic.com", "openrouter.ai"],
+        )),
+        _ => None,
+    }
+}
+
 pub fn guess_domains_for_key(key: &str) -> Vec<String> {
     let k = key.to_ascii_uppercase();
     if k.contains("STRIPE") {
@@ -579,5 +653,21 @@ EMPTY=
         assert!(cfg.should_blind_dotenv_entry("CUSTOM_FLAG", "yes"));
         // explicit public_keys still wins over mask_all_env_keys
         assert!(!cfg.should_blind_dotenv_entry("STRIPE_PUBLIC_TOKEN", "pk_live_1234567890"));
+    }
+
+    #[test]
+    fn test_agent_presets_match_paths_and_extensions() {
+        let (name, hosts) =
+            agent_preset_for_command(r"C:\Users\dev\AppData\Local\claude.EXE").unwrap();
+        assert_eq!(name, "claude");
+        assert!(hosts.contains(&"api.anthropic.com"));
+
+        let (name, hosts) = agent_preset_for_command("/usr/local/bin/codex").unwrap();
+        assert_eq!(name, "codex");
+        assert!(hosts.contains(&"api.openai.com"));
+        assert!(hosts.contains(&"chatgpt.com"));
+
+        assert!(agent_preset_for_command("gemini").is_some());
+        assert!(agent_preset_for_command("curl").is_none());
     }
 }

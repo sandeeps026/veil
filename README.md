@@ -80,25 +80,34 @@ irm https://raw.githubusercontent.com/sandeeps026/veil/main/scripts/install.ps1 
 
 ---
 
-## Quickstart (3 Minutes)
+## Quickstart (Zero Config)
+
+After installing, **no `veil.toml` and no flags required**:
 
 ```bash
-# 1. Verify veil works (runs offline in ~30ms with zero real secrets)
-veil demo
+veil claude          # auto-allows Anthropic API hosts, blinds secrets, masks .env
+veil codex           # auto-allows OpenAI / ChatGPT hosts
+veil gemini          # auto-allows Google AI hosts
+veil npm test        # works with any command
+```
 
-# 2. Check OS sandbox support & exposed credential files on this machine
-veil check
+### Even better: protect forever with one command
 
-# 3. Create veil.toml in your project (detects .env key NAMES only — never copies values)
-veil init
+```bash
+veil protect         # auto-detects installed agents and adds shell wrappers
+```
 
-# 4. Preview exactly what veil will blind, mask, and allow (zero side effects)
-veil run --dry-run -- claude
+Restart your terminal — from now on, typing plain **`claude`**, **`codex`**, or **`gemini`** automatically runs through `veil` with zero extra typing. Undo anytime with `veil unprotect`.
 
-# 5. Run any AI coding agent behind veil
-veil run -v -- claude
-veil run -v -- codex
-veil run -v -- gemini
+### Optional power-user commands
+
+```bash
+veil demo                          # self-contained 5-check live attack/defense demo (offline)
+veil check                         # inspect OS sandbox capabilities & exposed credential files
+veil init                          # create optional veil.toml (for custom domains/limits)
+veil run --dry-run -- claude       # preview blinded secrets, preset & allowed hosts
+veil run --sandbox low-il -- codex # stricter write confinement
+veil audit --blocked-only          # view blocked hosts & exfiltration attempts
 ```
 
 ### Move secrets out of `.env` into your OS vault
@@ -190,7 +199,10 @@ domains = ["api.stripe.com"]
 
 | Command | Description |
 | --- | --- |
-| `veil run [flags] -- <cmd>` | Run any agent or command behind `veil` (`--sandbox`, `--allow-host`, `--allow-all-hosts`, `--no-auto-blind`, `--no-mask-env`, `--dry-run`, `-v`) |
+| `veil <cmd> [args...]` | Zero-config shorthand (`veil claude`, `veil codex`, `veil gemini`, `veil npm test`) with automatic API host presets |
+| `veil protect [agents...]` | Auto-detect installed agents and wrap them in your shell profile so plain `claude`/`codex` run behind `veil` |
+| `veil unprotect` | Cleanly remove shell wrappers added by `veil protect` |
+| `veil run [flags] -- <cmd>` | Advanced runner (`--sandbox`, `--allow-host`, `--allow-all-hosts`, `--no-preset`, `--no-auto-blind`, `--no-mask-env`, `--dry-run`, `-v`) |
 | `veil init [--force]` | Create a starter `veil.toml` (variable names only, never values) |
 | `veil demo` | Run the self-contained 5-check live attack/defense demo (offline) |
 | `veil check` | Show host OS sandbox capabilities, orphaned backups, and exposed credential files |

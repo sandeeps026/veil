@@ -4,6 +4,7 @@ mod ca;
 mod config;
 mod demo;
 mod env_mask;
+mod protect;
 mod proxy;
 mod sandbox;
 mod ui;
@@ -22,8 +23,8 @@ use crate::audit::{now_ms, read_recent, AuditLogger};
 use crate::blind::{BlindEngine, SecretEntry};
 use crate::ca::VeilCa;
 use crate::config::{
-    default_veil_home, generate_starter_toml, guess_domains_for_key, looks_sensitive_env_name,
-    parse_dotenv, VeilConfig,
+    agent_preset_for_command, default_veil_home, generate_starter_toml, guess_domains_for_key,
+    looks_sensitive_env_name, parse_dotenv, VeilConfig,
 };
 use crate::proxy::{ProxyOptions, VeilProxy};
 use crate::sandbox::{
@@ -63,6 +64,9 @@ enum Commands {
         /// Disable virtual masking of on-disk `.env` files during the session
         #[arg(long)]
         no_mask_env: bool,
+        /// Disable automatic API host presets for known agents (claude, codex, gemini, ...)
+        #[arg(long)]
+        no_preset: bool,
         /// Preview blinded secret names, masked .env files, sandbox mode, and egress hosts without executing the command
         #[arg(long)]
         dry_run: bool,
@@ -102,6 +106,16 @@ enum Commands {
         #[command(subcommand)]
         action: SecretCommands,
     },
+    /// Automatically wrap installed agents (claude, codex, gemini, ...) in your shell profile
+    Protect {
+        /// Specific agent names to wrap (auto-detects installed agents if omitted)
+        agents: Vec<String>,
+    },
+    /// Remove auto-protect wrappers installed by `veil protect`
+    Unprotect,
+    /// Shorthand: run any command directly (e.g. `veil claude`, `veil codex`, `veil npm test`)
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 #[derive(Subcommand)]
@@ -139,6 +153,7 @@ async fn real_main() -> Result<i32> {
             allow_hosts,
             no_auto_blind,
             no_mask_env,
+            no_preset,
             dry_run,
             verbose,
             cmd,
@@ -150,6 +165,7 @@ async fn real_main() -> Result<i32> {
                 allow_hosts,
                 no_auto_blind,
                 no_mask_env,
+                no_preset,
                 dry_run,
                 verbose,
                 cmd,
@@ -166,6 +182,23 @@ async fn real_main() -> Result<i32> {
             json,
         } => cmd_audit(tail, blocked_only, json),
         Commands::Secret { action } => cmd_secret(action),
+        Commands::Protect { agents } => cmd_protect(agents),
+        Commands::Unprotect => cmd_unprotect(),
+        Commands::External(cmd) => {
+            cmd_run(RunOptions {
+                config_path: None,
+                sandbox_override: None,
+                allow_all_hosts: false,
+                allow_hosts: Vec::new(),
+                no_auto_blind: false,
+                no_mask_env: false,
+                no_preset: false,
+                dry_run: false,
+                verbose: false,
+                cmd,
+            })
+            .await
+        }
     }
 }
 
@@ -176,6 +209,7 @@ struct RunOptions {
     allow_hosts: Vec<String>,
     no_auto_blind: bool,
     no_mask_env: bool,
+    no_preset: bool,
     dry_run: bool,
     verbose: bool,
     cmd: Vec<String>,
@@ -189,6 +223,7 @@ async fn cmd_run(opts: RunOptions) -> Result<i32> {
         allow_hosts,
         no_auto_blind,
         no_mask_env,
+        no_preset,
         dry_run,
         verbose,
         cmd,
@@ -208,6 +243,18 @@ async fn cmd_run(opts: RunOptions) -> Result<i32> {
 
     if allow_all_hosts {
         cfg.egress.allow_all = true;
+    }
+    let active_preset = if !no_preset {
+        cmd.first().and_then(|p| agent_preset_for_command(p))
+    } else {
+        None
+    };
+    if let Some((_preset_name, hosts)) = active_preset {
+        for h in hosts {
+            if !cfg.egress.allow.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                cfg.egress.allow.push((*h).to_string());
+            }
+        }
     }
     for h in allow_hosts {
         if !cfg.egress.allow.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
@@ -346,6 +393,10 @@ async fn cmd_run(opts: RunOptions) -> Result<i32> {
             ui::bold("veil dry-run (no files modified, command not executed)")
         );
         println!("  Sandbox mode        : {}", mode.as_str());
+        println!(
+            "  Agent preset        : {}",
+            active_preset.map(|(n, _)| n).unwrap_or("none")
+        );
         println!(
             "  Mask .env on disk   : {}",
             if mask_enabled { "yes" } else { "no" }
@@ -575,6 +626,41 @@ fn cmd_init(force: bool) -> Result<i32> {
         target.display(),
         detected_keys.len()
     );
+    Ok(0)
+}
+
+fn cmd_protect(agents: Vec<String>) -> Result<i32> {
+    let report = protect::install_wrappers(&agents)?;
+    println!(
+        "{} auto-protect enabled for: {}",
+        ui::green("veil:"),
+        ui::bold(&report.agents.join(", "))
+    );
+    for p in &report.profiles_updated {
+        println!("  updated {}", p.display());
+    }
+    println!();
+    println!(
+        "  {}",
+        ui::dim("Restart your terminal — now plain `claude`, `codex`, etc. run through veil automatically.")
+    );
+    println!("  {}", ui::dim("Undo anytime with: veil unprotect"));
+    Ok(0)
+}
+
+fn cmd_unprotect() -> Result<i32> {
+    let removed = protect::remove_wrappers()?;
+    if removed.is_empty() {
+        println!("{}", ui::dim("No veil auto-protect wrappers found."));
+    } else {
+        for p in &removed {
+            println!(
+                "{} removed wrappers from {}",
+                ui::green("veil:"),
+                p.display()
+            );
+        }
+    }
     Ok(0)
 }
 
