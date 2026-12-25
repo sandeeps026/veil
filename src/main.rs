@@ -2,8 +2,11 @@ mod audit;
 mod blind;
 mod ca;
 mod config;
+mod daemon;
 mod demo;
 mod env_mask;
+mod gui;
+mod mcp;
 mod protect;
 mod proxy;
 mod sandbox;
@@ -24,7 +27,7 @@ use crate::blind::{BlindEngine, SecretEntry};
 use crate::ca::VeilCa;
 use crate::config::{
     agent_preset_for_command, default_veil_home, generate_starter_toml, guess_domains_for_key,
-    looks_sensitive_env_name, parse_dotenv, VeilConfig,
+    looks_sensitive_env_name, merge_no_proxy, parse_dotenv, VeilConfig,
 };
 use crate::proxy::{ProxyOptions, VeilProxy};
 use crate::sandbox::{
@@ -113,9 +116,83 @@ enum Commands {
     },
     /// Remove auto-protect wrappers installed by `veil protect`
     Unprotect,
+    /// Manage the persistent local Root CA (lets Electron/GUI apps trust veil seamlessly)
+    Ca {
+        #[command(subcommand)]
+        action: CaCommands,
+    },
+    /// Run a shared background loopback proxy for desktop-icon GUI apps (Cursor, Windsurf, VS Code)
+    Proxy {
+        #[command(subcommand)]
+        action: ProxyCommands,
+    },
+    /// Configure or restore GUI editors (Cursor, Windsurf, VS Code) to route through veil
+    Gui {
+        #[command(subcommand)]
+        action: GuiCommands,
+    },
+    /// Run a read-only stdio MCP server (exposes status, audit & key names — never secrets)
+    Mcp,
     /// Shorthand: run any command directly (e.g. `veil claude`, `veil codex`, `veil npm test`)
     #[command(external_subcommand)]
     External(Vec<String>),
+}
+
+#[derive(Subcommand)]
+enum CaCommands {
+    /// Generate the persistent Root CA at ~/.veil/ca/ without modifying the OS trust store
+    Init,
+    /// Generate (if needed) and install the Root CA into your user OS trust store
+    Install,
+    /// Remove the Root CA from your OS trust store and delete ~/.veil/ca/
+    Uninstall,
+    /// Show whether the persistent Root CA exists and is trusted
+    Status,
+    /// Print the path to the persistent Root CA PEM file
+    Path,
+}
+
+#[derive(Subcommand)]
+enum ProxyCommands {
+    /// Start the background loopback proxy daemon (default 127.0.0.1:41990)
+    Start {
+        #[arg(long, default_value_t = daemon::DEFAULT_PROXY_PORT)]
+        port: u16,
+        #[arg(long)]
+        allow_all_hosts: bool,
+    },
+    /// Stop the running background proxy daemon
+    Stop,
+    /// Show background proxy daemon status
+    Status,
+    /// Internal foreground server mode (used by `veil proxy start`)
+    #[command(hide = true)]
+    Serve {
+        #[arg(long, default_value_t = daemon::DEFAULT_PROXY_PORT)]
+        port: u16,
+        #[arg(long)]
+        allow_all_hosts: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GuiCommands {
+    /// Point Cursor, Windsurf, or VS Code settings.json at veil's local proxy (creates backup)
+    Configure {
+        /// Target editor: cursor | windsurf | vscode | all
+        #[arg(default_value = "all")]
+        target: String,
+        #[arg(long, default_value_t = daemon::DEFAULT_PROXY_PORT)]
+        port: u16,
+    },
+    /// Restore original settings.json for Cursor, Windsurf, or VS Code
+    Restore {
+        /// Target editor: cursor | windsurf | vscode | all
+        #[arg(default_value = "all")]
+        target: String,
+    },
+    /// Show installation and veil proxy status for GUI editors
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -184,6 +261,13 @@ async fn real_main() -> Result<i32> {
         Commands::Secret { action } => cmd_secret(action),
         Commands::Protect { agents } => cmd_protect(agents),
         Commands::Unprotect => cmd_unprotect(),
+        Commands::Ca { action } => cmd_ca(action),
+        Commands::Proxy { action } => cmd_proxy(action).await,
+        Commands::Gui { action } => cmd_gui(action),
+        Commands::Mcp => {
+            mcp::run_stdio_server()?;
+            Ok(0)
+        }
         Commands::External(cmd) => {
             cmd_run(RunOptions {
                 config_path: None,
@@ -249,10 +333,20 @@ async fn cmd_run(opts: RunOptions) -> Result<i32> {
     } else {
         None
     };
-    if let Some((_preset_name, hosts)) = active_preset {
-        for h in hosts {
+    if let Some(ref preset) = active_preset {
+        for h in preset.allow_hosts {
             if !cfg.egress.allow.iter().any(|x| x.eq_ignore_ascii_case(h)) {
                 cfg.egress.allow.push((*h).to_string());
+            }
+        }
+        for h in preset.passthrough_hosts {
+            if !cfg
+                .egress
+                .passthrough
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(h))
+            {
+                cfg.egress.passthrough.push((*h).to_string());
             }
         }
     }
@@ -395,7 +489,7 @@ async fn cmd_run(opts: RunOptions) -> Result<i32> {
         println!("  Sandbox mode        : {}", mode.as_str());
         println!(
             "  Agent preset        : {}",
-            active_preset.map(|(n, _)| n).unwrap_or("none")
+            active_preset.as_ref().map(|p| p.name).unwrap_or("none")
         );
         println!(
             "  Mask .env on disk   : {}",
@@ -454,8 +548,8 @@ async fn cmd_run(opts: RunOptions) -> Result<i32> {
         );
     }
 
-    // Start ephemeral Root CA + domain-locked proxy.
-    let ca = Arc::new(VeilCa::generate_ephemeral()?);
+    // Use persistent trusted Root CA if installed (`veil ca install`), else ephemeral.
+    let ca = Arc::new(VeilCa::load_persistent_or_ephemeral()?);
     let ca_dir = default_veil_home().join("sessions").join(&session_id);
     let ca_path = ca_dir.join("veil-ca.pem");
     let existing_bundle = std::env::var_os("SSL_CERT_FILE")
@@ -471,11 +565,18 @@ async fn cmd_run(opts: RunOptions) -> Result<i32> {
         ca: Arc::clone(&ca),
         host_overrides: HashMap::new(),
         extra_roots: Vec::new(),
+        bind_addr: None,
     })
     .await?;
 
     let proxy_url = proxy.url();
     let ca_str = ca_path.to_string_lossy().into_owned();
+    let no_proxy = merge_no_proxy(
+        child_env
+            .get("NO_PROXY")
+            .or_else(|| child_env.get("no_proxy"))
+            .map(String::as_str),
+    );
     child_env.insert("VEIL_ACTIVE".into(), "1".into());
     child_env.insert("VEIL_SESSION_ID".into(), session_id.clone());
     child_env.insert("VEIL_SANDBOX_MODE".into(), mode.as_str().into());
@@ -484,8 +585,8 @@ async fn cmd_run(opts: RunOptions) -> Result<i32> {
     child_env.insert("ALL_PROXY".into(), proxy_url.clone());
     child_env.insert("http_proxy".into(), proxy_url.clone());
     child_env.insert("https_proxy".into(), proxy_url.clone());
-    child_env.insert("NO_PROXY".into(), "localhost,127.0.0.1,::1".into());
-    child_env.insert("no_proxy".into(), "localhost,127.0.0.1,::1".into());
+    child_env.insert("NO_PROXY".into(), no_proxy.clone());
+    child_env.insert("no_proxy".into(), no_proxy);
     child_env.insert("SSL_CERT_FILE".into(), ca_str.clone());
     child_env.insert("NODE_EXTRA_CA_CERTS".into(), ca_str.clone());
     child_env.insert("REQUESTS_CA_BUNDLE".into(), ca_str.clone());
@@ -664,6 +765,171 @@ fn cmd_unprotect() -> Result<i32> {
     Ok(0)
 }
 
+fn cmd_ca(action: CaCommands) -> Result<i32> {
+    match action {
+        CaCommands::Init => {
+            let (_ca, path) = VeilCa::load_or_create_persistent()?;
+            println!(
+                "{} persistent Root CA ready at {}",
+                ui::green("veil:"),
+                path.display()
+            );
+            Ok(0)
+        }
+        CaCommands::Install => {
+            let (_ca, path) = VeilCa::load_or_create_persistent()?;
+            let msg = ca::install_ca_in_trust_store(&path)?;
+            println!("{} {msg}", ui::green("veil:"));
+            println!("  {}", ui::dim("GUI apps (Cursor, Windsurf, VS Code, Antigravity) will now trust veil's proxy."));
+            Ok(0)
+        }
+        CaCommands::Uninstall => {
+            let msg = ca::uninstall_ca()?;
+            println!("{} {msg}", ui::green("veil:"));
+            Ok(0)
+        }
+        CaCommands::Status => {
+            let cert = ca::persistent_ca_cert_path();
+            println!(
+                "  Persistent CA file  : {}",
+                if cert.is_file() {
+                    ui::green(&cert.display().to_string())
+                } else {
+                    ui::dim("not created (using ephemeral CA; run `veil ca install`)")
+                }
+            );
+            println!(
+                "  OS trust store      : {}",
+                if ca::is_ca_trusted() {
+                    ui::green("trusted")
+                } else {
+                    ui::yellow("not installed")
+                }
+            );
+            Ok(0)
+        }
+        CaCommands::Path => {
+            println!("{}", ca::persistent_ca_cert_path().display());
+            Ok(0)
+        }
+    }
+}
+
+async fn cmd_proxy(action: ProxyCommands) -> Result<i32> {
+    match action {
+        ProxyCommands::Start {
+            port,
+            allow_all_hosts,
+        } => {
+            let st = daemon::start_background(port, allow_all_hosts)?;
+            println!(
+                "{} background proxy running at {} (pid {})",
+                ui::green("veil:"),
+                st.url(),
+                st.pid
+            );
+            Ok(0)
+        }
+        ProxyCommands::Stop => {
+            if daemon::stop()? {
+                println!("{} background proxy stopped", ui::green("veil:"));
+            } else {
+                println!("{}", ui::dim("Background proxy is not running."));
+            }
+            Ok(0)
+        }
+        ProxyCommands::Status => {
+            if let Some(st) = daemon::status() {
+                println!(
+                    "{} running at {} (pid {})",
+                    ui::green("veil proxy:"),
+                    st.url(),
+                    st.pid
+                );
+            } else {
+                println!("{}", ui::dim("veil proxy: stopped"));
+            }
+            Ok(0)
+        }
+        ProxyCommands::Serve {
+            port,
+            allow_all_hosts,
+        } => {
+            daemon::serve_foreground(port, allow_all_hosts).await?;
+            Ok(0)
+        }
+    }
+}
+
+fn cmd_gui(action: GuiCommands) -> Result<i32> {
+    match action {
+        GuiCommands::Configure { target, port } => {
+            let proxy_url = format!("http://127.0.0.1:{port}");
+            let editors = gui::parse_targets(&target)?;
+            let mut updated = 0usize;
+            for ed in editors {
+                if let Some(path) = gui::configure_editor(ed, &proxy_url)? {
+                    println!(
+                        "{} configured {} -> {proxy_url} ({})",
+                        ui::green("veil:"),
+                        ed.name(),
+                        path.display()
+                    );
+                    updated += 1;
+                }
+            }
+            if updated == 0 {
+                println!("{}", ui::dim("No matching installed GUI editors found."));
+            } else if daemon::status().is_none() {
+                println!(
+                    "  {}",
+                    ui::yellow("Next: run `veil ca install` and `veil proxy start` (then restart the editor).")
+                );
+            } else {
+                println!("  {}", ui::dim("Restart your editor to apply proxy settings. Undo anytime with `veil gui restore`."));
+            }
+            Ok(0)
+        }
+        GuiCommands::Restore { target } => {
+            let editors = gui::parse_targets(&target)?;
+            let mut restored = 0usize;
+            for ed in editors {
+                if let Some(path) = gui::restore_editor(ed)? {
+                    println!(
+                        "{} restored {} ({})",
+                        ui::green("veil:"),
+                        ed.name(),
+                        path.display()
+                    );
+                    restored += 1;
+                }
+            }
+            if restored == 0 {
+                println!("{}", ui::dim("No GUI editor settings needed restoring."));
+            }
+            Ok(0)
+        }
+        GuiCommands::Status => {
+            for ed in [
+                gui::GuiEditor::Cursor,
+                gui::GuiEditor::Windsurf,
+                gui::GuiEditor::VsCode,
+            ] {
+                let (installed, proxy) = gui::editor_status(ed);
+                let state = if !installed {
+                    ui::dim("not installed")
+                } else if let Some(p) = proxy {
+                    ui::green(&format!("proxy={p}"))
+                } else {
+                    ui::yellow("not configured")
+                };
+                println!("  {:<12}: {state}", ed.name());
+            }
+            Ok(0)
+        }
+    }
+}
+
 fn cmd_recover() -> Result<i32> {
     let restored = env_mask::recover_orphans()?;
     if restored.is_empty() {
@@ -708,6 +974,21 @@ fn cmd_check() -> Result<i32> {
         }
     );
 
+    println!(
+        "  Persistent Root CA  : {}",
+        if ca::is_ca_trusted() {
+            ui::green("trusted")
+        } else {
+            ui::dim("not installed (ephemeral; run `veil ca install` for GUI apps)")
+        }
+    );
+    println!(
+        "  Background Proxy    : {}",
+        match daemon::status() {
+            Some(st) => ui::green(&format!("running ({})", st.url())),
+            None => ui::dim("stopped (start with `veil proxy start` for GUI apps)"),
+        }
+    );
     let orphans = env_mask::count_orphans();
     if orphans > 0 {
         println!(

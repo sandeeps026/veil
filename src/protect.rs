@@ -5,7 +5,9 @@ use std::path::PathBuf;
 const START_MARKER: &str = "# >>> veil auto-protect >>>";
 const END_MARKER: &str = "# <<< veil auto-protect <<<";
 
-pub const SUPPORTED_AGENTS: &[&str] = &["claude", "codex", "gemini", "aider", "opencode", "goose"];
+pub const SUPPORTED_AGENTS: &[&str] = &[
+    "claude", "codex", "gemini", "aider", "opencode", "goose", "qwen",
+];
 
 pub struct ProtectReport {
     pub agents: Vec<String>,

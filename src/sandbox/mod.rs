@@ -129,6 +129,16 @@ pub fn scan_sensitive_paths(cwd: &Path) -> Vec<SensitivePathFinding> {
             ("GPG keyring", &[".gnupg"]),
             ("Claude Code credentials", &[".claude", ".credentials.json"]),
             ("Codex CLI auth", &[".codex", "auth.json"]),
+            (
+                "Gemini CLI config",
+                &[".config", "gemini-api", "config.yaml"],
+            ),
+            (
+                "OpenCode auth",
+                &[".local", "share", "opencode", "auth.json"],
+            ),
+            ("Qwen CLI config", &[".qwen"]),
+            ("Codeium/Windsurf data", &[".codeium"]),
             ("npm auth token", &[".npmrc"]),
             ("PyPI credentials", &[".pypirc"]),
             ("Git credentials", &[".git-credentials"]),

@@ -58,6 +58,7 @@ struct BlindEngineInner {
     leak_ac: Option<AhoCorasick>,
     leak_meta: Vec<LeakPattern>,
     leak_replacements: Vec<String>,
+    leak_pattern_bytes: Vec<Vec<u8>>,
 }
 
 impl BlindEngine {
@@ -134,6 +135,7 @@ impl BlindEngine {
                 leak_ac,
                 leak_meta,
                 leak_replacements,
+                leak_pattern_bytes: leak_patterns,
             }),
         }
     }
@@ -260,6 +262,77 @@ impl BlindEngine {
         let (bytes, _) = self.scrub_response(text.as_bytes());
         String::from_utf8_lossy(&bytes).into_owned()
     }
+
+    /// Create a zero-latency streaming secret scrubber for SSE (`text/event-stream`) and chunked
+    /// responses. Holds back ONLY a trailing suffix that is a strict prefix of a known secret
+    /// pattern, so normal AI tokens stream immediately with 0ms buffering while secrets split
+    /// across chunk boundaries are still caught and replaced with placeholders.
+    pub fn stream_scrubber(&self) -> StreamScrubber {
+        StreamScrubber {
+            engine: self.clone(),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Length of the longest suffix of `data` that is a strict prefix of any leak pattern.
+    fn longest_pending_prefix_len(&self, data: &[u8]) -> usize {
+        if self.inner.leak_pattern_bytes.is_empty() || data.is_empty() {
+            return 0;
+        }
+        let max_check = self
+            .inner
+            .leak_pattern_bytes
+            .iter()
+            .map(|p| p.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0)
+            .min(data.len());
+        let mut best = 0usize;
+        for pat in &self.inner.leak_pattern_bytes {
+            let limit = max_check.min(pat.len().saturating_sub(1));
+            for len in (best + 1..=limit).rev() {
+                if data.ends_with(&pat[..len]) {
+                    best = len;
+                    break;
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Stateful cross-chunk secret echo scrubber for streaming responses (SSE / chunked).
+pub struct StreamScrubber {
+    engine: BlindEngine,
+    pending: Vec<u8>,
+}
+
+impl StreamScrubber {
+    pub fn push(&mut self, chunk: &[u8]) -> (Vec<u8>, Vec<String>) {
+        if chunk.is_empty() && self.pending.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        self.pending.extend_from_slice(chunk);
+        let (clean, scrubbed) = self.engine.scrub_response(&self.pending);
+        let hold = self.engine.longest_pending_prefix_len(&clean);
+        if hold == 0 {
+            self.pending.clear();
+            (clean, scrubbed)
+        } else {
+            let emit_len = clean.len() - hold;
+            let emit = clean[..emit_len].to_vec();
+            self.pending = clean[emit_len..].to_vec();
+            (emit, scrubbed)
+        }
+    }
+
+    pub fn finish(&mut self) -> (Vec<u8>, Vec<String>) {
+        if self.pending.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let tail = std::mem::take(&mut self.pending);
+        self.engine.scrub_response(&tail)
+    }
 }
 
 pub fn url_encode(s: &str, uppercase: bool) -> String {
@@ -352,5 +425,39 @@ mod tests {
         assert!(!s.contains("sk_live_SUPER_SECRET_999"));
         assert!(!s.contains(&b64));
         assert_eq!(names, vec!["STRIPE_SECRET_KEY"]);
+    }
+
+    #[test]
+    fn stream_scrubber_catches_secret_split_across_chunks_with_zero_lag_on_normal_text() {
+        let eng = test_engine();
+        let mut sc = eng.stream_scrubber();
+
+        // Normal text streams immediately with 0 bytes held back.
+        let (c0, s0) = sc.push(b"data: hello world\n\n");
+        assert_eq!(c0, b"data: hello world\n\n");
+        assert!(s0.is_empty());
+
+        // Secret split right across chunk boundary.
+        let (c1, s1) = sc.push(b"data: key=sk_live_SUPER_");
+        assert_eq!(c1, b"data: key=");
+        assert!(s1.is_empty());
+
+        let (c2, s2) = sc.push(b"SECRET_999!\n\n");
+        assert_eq!(c2, b"__VEIL_aabbccddeeff__!\n\n");
+        assert_eq!(s2, vec!["STRIPE_SECRET_KEY"]);
+
+        let (tail, _) = sc.finish();
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn stream_scrubber_flushes_false_prefix_on_finish() {
+        let eng = test_engine();
+        let mut sc = eng.stream_scrubber();
+        let (c1, _) = sc.push(b"sk_live_");
+        assert!(c1.is_empty());
+        let (tail, s) = sc.finish();
+        assert_eq!(tail, b"sk_live_");
+        assert!(s.is_empty());
     }
 }

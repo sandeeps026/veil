@@ -3,8 +3,9 @@ use bytes::Bytes;
 use http::{
     header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
 };
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -13,7 +14,9 @@ use rustls::{ClientConfig, RootCertStore};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,14 +24,94 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
-
 use crate::audit::AuditLogger;
-use crate::blind::{BlindEngine, OutboundAction};
+use crate::blind::{BlindEngine, OutboundAction, StreamScrubber};
 use crate::ca::VeilCa;
 use crate::config::{strip_port, VeilConfig};
 
-type BoxBody = Full<Bytes>;
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+
+type BoxBody = UnsyncBoxBody<Bytes, hyper::Error>;
+
+fn full_body(bytes: Bytes) -> BoxBody {
+    Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+/// Zero-buffering streaming body that scrubs echoed secrets across chunk boundaries
+/// (used for Server-Sent Events / `text/event-stream` and streaming AI completions).
+struct StreamScrubBody {
+    inner: Incoming,
+    scrubber: StreamScrubber,
+    audit: AuditLogger,
+    host: String,
+    flushed: bool,
+    scrubbed_names: Vec<String>,
+}
+
+impl Body for StreamScrubBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        if self.flushed {
+            return Poll::Ready(None);
+        }
+        loop {
+            match Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(chunk) = frame.data_ref() {
+                        let (clean, names) = self.scrubber.push(chunk);
+                        for n in names {
+                            if !self.scrubbed_names.contains(&n) {
+                                self.audit.record(
+                                    "response_scrubbed",
+                                    Some(&self.host),
+                                    Some(&n),
+                                    Some("streamed secret replaced with placeholder"),
+                                    false,
+                                );
+                                self.scrubbed_names.push(n);
+                            }
+                        }
+                        if clean.is_empty() {
+                            // Partial secret prefix buffered — pull the next chunk immediately.
+                            continue;
+                        }
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(clean)))));
+                    }
+                    return Poll::Ready(Some(Ok(frame)));
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                Poll::Ready(None) => {
+                    self.flushed = true;
+                    let (tail, names) = self.scrubber.finish();
+                    for n in names {
+                        if !self.scrubbed_names.contains(&n) {
+                            self.audit.record(
+                                "response_scrubbed",
+                                Some(&self.host),
+                                Some(&n),
+                                Some("streamed secret replaced with placeholder"),
+                                false,
+                            );
+                            self.scrubbed_names.push(n);
+                        }
+                    }
+                    if !tail.is_empty() {
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(tail)))));
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
 
 pub struct ProxyOptions {
     pub config: VeilConfig,
@@ -39,6 +122,8 @@ pub struct ProxyOptions {
     pub host_overrides: HashMap<String, SocketAddr>,
     /// Extra trusted root certs for upstream TLS (used by `veil demo` and tests).
     pub extra_roots: Vec<CertificateDer<'static>>,
+    /// Optional explicit listen address (`127.0.0.1:0` if None).
+    pub bind_addr: Option<SocketAddr>,
 }
 
 struct ProxyState {
@@ -72,9 +157,12 @@ impl VeilProxy {
             .with_root_certificates(roots)
             .with_no_client_auth();
 
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let bind_to = opts
+            .bind_addr
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+        let listener = TcpListener::bind(bind_to)
             .await
-            .context("failed to bind veil proxy on 127.0.0.1:0")?;
+            .with_context(|| format!("failed to bind veil proxy on {bind_to}"))?;
         let addr = listener.local_addr()?;
 
         let state = Arc::new(ProxyState {
@@ -137,7 +225,6 @@ impl Drop for VeilProxy {
 }
 
 async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()> {
-    // Peek first bytes to distinguish CONNECT tunneling from plain HTTP proxy requests.
     let mut peek_buf = [0u8; 4096];
     let n = stream.peek(&mut peek_buf).await?;
     if n == 0 {
@@ -145,7 +232,6 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Re
     }
     let preview = String::from_utf8_lossy(&peek_buf[..n]);
     if preview.starts_with("CONNECT ") {
-        // Read full CONNECT request headers.
         let mut req_bytes = Vec::new();
         let mut tmp = [0u8; 1024];
         loop {
@@ -199,7 +285,35 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Re
             return Ok(());
         }
 
-        // Accept tunnel and terminate TLS with our ephemeral per-host leaf certificate.
+        // TLS passthrough for explicitly pinned / HTTP/2 IDE backends (no MITM).
+        if state.config.is_passthrough_host(&host) {
+            let connect_fut = connect_upstream(&state, &host, port);
+            let mut upstream = match timeout(UPSTREAM_TIMEOUT, connect_fut).await {
+                Ok(Ok(s)) => s,
+                _ => {
+                    let msg = format!("veil passthrough connect to {host}:{port} failed\n");
+                    let resp = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                        msg.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return Ok(());
+                }
+            };
+            state.audit.record(
+                "request_allowed",
+                Some(&host),
+                None,
+                Some("tls-passthrough"),
+                false,
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+            return Ok(());
+        }
+
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
@@ -227,11 +341,15 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Re
             let h = Arc::clone(&host_arc);
             async move { Ok::<_, Infallible>(forward_http(req, &h, port, true, st).await) }
         });
-        let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+        // Enable upgrades so WebSocket `101 Switching Protocols` works over MITM TLS.
+        let _ = server_http1::Builder::new()
+            .serve_connection(io, svc)
+            .with_upgrades()
+            .await;
         return Ok(());
     }
 
-    // Plain HTTP proxy request (e.g. GET http://example.com/path HTTP/1.1).
+    // Plain HTTP proxy request.
     let io = TokioIo::new(stream);
     let svc = service_fn(move |req: Request<Incoming>| {
         let st = Arc::clone(&state);
@@ -277,23 +395,34 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Re
             Ok(forward_http(req, &host, port, false, st).await)
         }
     });
-    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+    let _ = server_http1::Builder::new()
+        .serve_connection(io, svc)
+        .with_upgrades()
+        .await;
     Ok(())
 }
 
+async fn connect_upstream(state: &ProxyState, host: &str, port: u16) -> std::io::Result<TcpStream> {
+    if let Some(addr) = state.host_overrides.get(&host.to_ascii_lowercase()) {
+        TcpStream::connect(*addr).await
+    } else {
+        TcpStream::connect((host, port)).await
+    }
+}
+
 async fn forward_http(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     host: &str,
     port: u16,
     is_tls: bool,
     state: Arc<ProxyState>,
 ) -> Response<BoxBody> {
-    let (parts, incoming_body) = req.into_parts();
-    let method: Method = parts.method;
+    let ws_upgrade = is_websocket_upgrade(req.headers());
+    let method: Method = req.method().clone();
 
     // 1. Inspect URI path + query.
-    let path_and_query = parts
-        .uri
+    let path_and_query = req
+        .uri()
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
@@ -328,15 +457,22 @@ async fn forward_http(
         }
     };
 
-    // 2. Inspect headers and strip hop-by-hop + compression headers.
+    // 2. Inspect headers.
     let mut out_headers = HeaderMap::new();
-    for (name, value) in &parts.headers {
+    for (name, value) in req.headers() {
         let lower = name.as_str().to_ascii_lowercase();
-        if is_hop_by_hop(&lower)
-            || lower == "accept-encoding"
-            || lower == "content-length"
-            || lower == "proxy-authorization"
-        {
+        let skip = if ws_upgrade {
+            matches!(
+                lower.as_str(),
+                "proxy-connection" | "proxy-authorization" | "accept-encoding" | "content-length"
+            )
+        } else {
+            is_hop_by_hop(&lower)
+                || lower == "accept-encoding"
+                || lower == "content-length"
+                || lower == "proxy-authorization"
+        };
+        if skip {
             continue;
         }
         match state.blind.inspect_and_inject(host, value.as_bytes()) {
@@ -370,7 +506,6 @@ async fn forward_http(
         }
     }
 
-    // Ensure Host header is set cleanly.
     if !out_headers.contains_key(header::HOST) {
         let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) {
             host.to_string()
@@ -381,15 +516,136 @@ async fn forward_http(
             out_headers.insert(header::HOST, hv);
         }
     }
-    // Force identity encoding so upstream responses can always be reliably scrubbed.
-    out_headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("identity"),
-    );
-    out_headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
 
-    // 3. Collect and inspect request body.
-    let body_bytes = match incoming_body.collect().await {
+    // Force identity encoding on standard HTTP requests so echoed secrets cannot hide behind gzip/br/zstd.
+    if !ws_upgrade {
+        out_headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        out_headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+
+    let uri: Uri = match clean_path_and_query.parse() {
+        Ok(u) => u,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid-uri",
+                "invalid request URI\n",
+            );
+        }
+    };
+
+    // 3. Handle WebSocket Upgrade bidirectionally (no body buffering, no idle timeout).
+    if ws_upgrade {
+        let client_upgrade = hyper::upgrade::on(&mut req);
+        let mut out_req = Request::builder().method(method).uri(uri);
+        for (k, v) in out_headers.iter() {
+            out_req = out_req.header(k, v);
+        }
+        let out_req = match out_req.body(Full::new(Bytes::new())) {
+            Ok(r) => r,
+            Err(e) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "ws-build-error",
+                    &format!("failed to build websocket request: {e}\n"),
+                );
+            }
+        };
+
+        state.audit.record(
+            "request_allowed",
+            Some(host),
+            None,
+            Some("websocket"),
+            false,
+        );
+
+        let tcp = match timeout(UPSTREAM_TIMEOUT, connect_upstream(&state, host, port)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream-connect-failed",
+                    &format!("veil websocket connect to {host}:{port} failed\n"),
+                );
+            }
+        };
+
+        let mut upstream_resp = if is_tls {
+            let Ok(sni) = ServerName::try_from(host.to_string()) else {
+                return error_response(StatusCode::BAD_GATEWAY, "invalid-sni", "invalid SNI\n");
+            };
+            let tls = match timeout(UPSTREAM_TIMEOUT, state.tls_connector.connect(sni, tcp)).await {
+                Ok(Ok(t)) => t,
+                _ => {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream-tls-failed",
+                        "websocket TLS handshake failed\n",
+                    );
+                }
+            };
+            match send_http1_with_upgrades(TokioIo::new(tls), out_req).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream-ws-error",
+                        &format!("websocket upgrade failed: {e}\n"),
+                    );
+                }
+            }
+        } else {
+            match send_http1_with_upgrades(TokioIo::new(tcp), out_req).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream-ws-error",
+                        &format!("websocket upgrade failed: {e}\n"),
+                    );
+                }
+            }
+        };
+
+        let status = upstream_resp.status();
+        let mut resp_builder = Response::builder().status(status);
+        for (k, v) in upstream_resp.headers() {
+            resp_builder = resp_builder.header(k, v);
+        }
+
+        if status == StatusCode::SWITCHING_PROTOCOLS {
+            let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
+            tokio::spawn(async move {
+                if let Ok((client_io, upstream_io)) =
+                    tokio::try_join!(client_upgrade, upstream_upgrade)
+                {
+                    let mut c = TokioIo::new(client_io);
+                    let mut u = TokioIo::new(upstream_io);
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                }
+            });
+            return resp_builder
+                .body(full_body(Bytes::new()))
+                .expect("ws 101 response");
+        }
+
+        let body_bytes = upstream_resp
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        return resp_builder
+            .body(full_body(body_bytes))
+            .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "ws-error", ""));
+    }
+
+    // 4. Collect and inspect standard request body.
+    let body_bytes = match req.into_body().collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(e) => {
             return error_response(
@@ -441,17 +697,6 @@ async fn forward_http(
         }
     }
 
-    let uri: Uri = match clean_path_and_query.parse() {
-        Ok(u) => u,
-        Err(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid-uri",
-                "invalid request URI\n",
-            );
-        }
-    };
-
     let mut out_req = Request::builder().method(method).uri(uri);
     for (k, v) in out_headers.iter() {
         out_req = out_req.header(k, v);
@@ -471,15 +716,8 @@ async fn forward_http(
         .audit
         .record("request_allowed", Some(host), None, None, false);
 
-    // 4. Send request to upstream (respecting host_overrides & timeout).
-    let connect_fut = async {
-        if let Some(addr) = state.host_overrides.get(&host.to_ascii_lowercase()) {
-            TcpStream::connect(*addr).await
-        } else {
-            TcpStream::connect((host, port)).await
-        }
-    };
-    let tcp = match timeout(UPSTREAM_TIMEOUT, connect_fut).await {
+    // 5. Connect & send upstream request (with timeout on handshake & headers only).
+    let tcp = match timeout(UPSTREAM_TIMEOUT, connect_upstream(&state, host, port)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return error_response(
@@ -552,27 +790,28 @@ async fn forward_http(
         }
     };
 
-    // 5. Scrub response headers and body (stops echo/reflection attacks).
+    // 6. Decide streaming vs buffered response scrubbing.
     let status = resp.status();
     let resp_headers = resp.headers().clone();
-    let resp_bytes = match resp.into_body().collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(e) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "response-read-error",
-                &format!("failed to read upstream response: {e}\n"),
-            );
-        }
-    };
+    let content_type = resp_headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_len = resp_headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
 
-    let (clean_body, scrubbed_body) = state.blind.scrub_response(&resp_bytes);
-    let mut scrubbed_any = scrubbed_body;
+    let is_sse = content_type.contains("text/event-stream");
+    let is_binary = is_binary_content_type(&content_type);
+    let is_too_large = content_len.is_some_and(|n| n > state.config.egress.max_body_bytes);
 
+    let mut scrubbed_any: Vec<String> = Vec::new();
     let mut builder = Response::builder().status(status);
     for (k, v) in resp_headers.iter() {
         let lower = k.as_str().to_ascii_lowercase();
-        if is_hop_by_hop(&lower) || lower == "content-length" {
+        if is_hop_by_hop(&lower) || (!is_binary && !is_too_large && lower == "content-length") {
             continue;
         }
         let (clean_val, scrubbed_hdr) = state.blind.scrub_response(v.as_bytes());
@@ -585,8 +824,61 @@ async fn forward_http(
             builder = builder.header(k, hv);
         }
     }
-
     for sname in &scrubbed_any {
+        state.audit.record(
+            "response_scrubbed",
+            Some(host),
+            Some(sname),
+            Some("echoed secret replaced with placeholder"),
+            false,
+        );
+    }
+
+    // 6a. SSE / streaming text: zero-buffering cross-chunk secret scrubbing!
+    if is_sse {
+        let body = StreamScrubBody {
+            inner: resp.into_body(),
+            scrubber: state.blind.stream_scrubber(),
+            audit: state.audit.clone(),
+            host: host.to_string(),
+            flushed: false,
+            scrubbed_names: Vec::new(),
+        };
+        return builder.body(body.boxed_unsync()).unwrap_or_else(|_| {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "sse-error", "")
+        });
+    }
+
+    // 6b. Binary or oversized responses: stream straight through without OOM.
+    if is_binary || is_too_large {
+        return builder
+            .body(resp.into_body().boxed_unsync())
+            .unwrap_or_else(|_| {
+                error_response(StatusCode::INTERNAL_SERVER_ERROR, "stream-error", "")
+            });
+    }
+
+    // 6c. Standard buffered text/JSON response scrubbing with exact Content-Length.
+    let resp_bytes = match resp.into_body().collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "response-read-error",
+                &format!("failed to read upstream response: {e}\n"),
+            );
+        }
+    };
+
+    let (clean_body, scrubbed_body) = state.blind.scrub_response(&resp_bytes);
+    let mut body_scrubbed_new = Vec::new();
+    for s in scrubbed_body {
+        if !scrubbed_any.contains(&s) {
+            scrubbed_any.push(s.clone());
+            body_scrubbed_new.push(s);
+        }
+    }
+    for sname in &body_scrubbed_new {
         state.audit.record(
             "response_scrubbed",
             Some(host),
@@ -604,7 +896,7 @@ async fn forward_http(
         );
     }
     builder
-        .body(Full::new(Bytes::from(clean_body)))
+        .body(full_body(Bytes::from(clean_body)))
         .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "build-error", ""))
 }
 
@@ -618,6 +910,49 @@ where
     });
     let resp = sender.send_request(req).await?;
     Ok(resp)
+}
+
+async fn send_http1_with_upgrades<IO>(
+    io: IO,
+    req: Request<Full<Bytes>>,
+) -> Result<Response<Incoming>>
+where
+    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    let resp = sender.send_request(req).await?;
+    Ok(resp)
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let has_upgrade = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let has_conn_upgrade = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    has_upgrade && has_conn_upgrade
+}
+
+fn is_binary_content_type(ct_lower: &str) -> bool {
+    ct_lower.starts_with("image/")
+        || ct_lower.starts_with("audio/")
+        || ct_lower.starts_with("video/")
+        || ct_lower.starts_with("font/")
+        || ct_lower.starts_with("application/octet-stream")
+        || ct_lower.starts_with("application/wasm")
+        || ct_lower.starts_with("application/zip")
+        || ct_lower.starts_with("application/pdf")
+        || ct_lower.starts_with("application/gzip")
+        || ct_lower.starts_with("application/x-tar")
 }
 
 fn audit_event_for_reason(reason: &str) -> &'static str {
@@ -641,7 +976,7 @@ fn error_response(status: StatusCode, reason: &str, msg: &str) -> Response<BoxBo
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(HeaderName::from_static("x-veil-blocked"), reason)
         .header(header::CONTENT_LENGTH, msg.len().to_string())
-        .body(Full::new(Bytes::from(msg.to_string())))
+        .body(full_body(Bytes::from(msg.to_string())))
         .expect("static error response")
 }
 
@@ -719,5 +1054,20 @@ mod tests {
         assert!(is_self_proxy("::1", 44555, addr));
         assert!(!is_self_proxy("127.0.0.1", 8080, addr));
         assert!(!is_self_proxy("api.stripe.com", 44555, addr));
+    }
+
+    #[test]
+    fn detects_websocket_and_binary_types() {
+        let mut h = HeaderMap::new();
+        h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, Upgrade"),
+        );
+        assert!(is_websocket_upgrade(&h));
+        assert!(is_binary_content_type("image/png"));
+        assert!(is_binary_content_type("application/octet-stream"));
+        assert!(!is_binary_content_type("text/event-stream"));
+        assert!(!is_binary_content_type("application/json"));
     }
 }

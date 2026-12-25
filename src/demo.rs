@@ -104,6 +104,7 @@ pub async fn run_demo() -> Result<i32> {
         ca: Arc::clone(&veil_ca),
         host_overrides,
         extra_roots: vec![server_ca.cert_der()],
+        bind_addr: None,
     })
     .await?;
 

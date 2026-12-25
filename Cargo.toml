@@ -1,6 +1,6 @@
 [package]
 name = "veil"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "Zero-Docker credential-blinding sandbox and domain-locked egress proxy for AI coding agents"
 license = "MIT"
@@ -24,7 +24,7 @@ http-body-util = "0.1"
 hyper = { version = "1.6", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 rand = "0.8"
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "x509-parser"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1.11"
 serde = { version = "1.0", features = ["derive"] }

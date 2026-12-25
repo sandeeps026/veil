@@ -103,6 +103,10 @@ pub struct EgressConfig {
     pub allow: Vec<String>,
     #[serde(default)]
     pub deny: Vec<String>,
+    /// Allowed hosts tunneled as raw encrypted TLS (no MITM) — ideal for HTTP/2 or cert-pinned
+    /// IDE backends (e.g. `api3.cursor.sh`, `repo42.cursor.sh`).
+    #[serde(default)]
+    pub passthrough: Vec<String>,
     /// Maximum request/response body size inspected in memory (bytes).
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
@@ -122,6 +126,7 @@ impl Default for EgressConfig {
             allow_all: false,
             allow: default_egress_allow(),
             deny: Vec::new(),
+            passthrough: Vec::new(),
             max_body_bytes: default_max_body_bytes(),
         }
     }
@@ -216,6 +221,14 @@ impl VeilConfig {
             || looks_sensitive_value(value)
     }
 
+    pub fn is_passthrough_host(&self, host: &str) -> bool {
+        let host_clean = strip_port(host).to_ascii_lowercase();
+        self.egress
+            .passthrough
+            .iter()
+            .any(|pat| domain_matches(&host_clean, pat))
+    }
+
     pub fn is_host_allowed(&self, host: &str) -> bool {
         let host_clean = strip_port(host).to_ascii_lowercase();
         if self
@@ -235,6 +248,9 @@ impl VeilConfig {
             .iter()
             .any(|pat| domain_matches(&host_clean, pat))
         {
+            return true;
+        }
+        if self.is_passthrough_host(&host_clean) {
             return true;
         }
         self.secrets.values().any(|rule| {
@@ -317,10 +333,35 @@ pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Automatically allow required API domains for known AI coding agents so
-/// `veil claude`, `veil codex`, `veil gemini`, etc. work with zero flags.
+/// Merge user's existing `NO_PROXY` entries with required local bypasses so local dev servers
+/// (Vite, Next.js, Postgres, Redis, etc.) never route through `veil`'s proxy.
+pub fn merge_no_proxy(existing: Option<&str>) -> String {
+    let mut items: Vec<String> = Vec::new();
+    for required in ["localhost", "127.0.0.1", "::1", "*.local"] {
+        items.push(required.to_string());
+    }
+    if let Some(raw) = existing {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !items.iter().any(|i| i.eq_ignore_ascii_case(trimmed)) {
+                items.push(trimmed.to_string());
+            }
+        }
+    }
+    items.join(",")
+}
+
+pub struct AgentPreset {
+    pub name: &'static str,
+    pub allow_hosts: &'static [&'static str],
+    /// Hosts tunneled as raw encrypted TLS (HTTP/2 or certificate-pinned IDE endpoints).
+    pub passthrough_hosts: &'static [&'static str],
+}
+
+/// Automatically allow required API domains for known AI coding CLIs AND GUI apps so
+/// `veil claude`, `veil codex`, `veil cursor`, etc. work with zero flags.
 /// Unknown/attacker domains remain blocked (HTTP 403) and secret-domain locks stay enforced.
-pub fn agent_preset_for_command(program: &str) -> Option<(&'static str, &'static [&'static str])> {
+pub fn agent_preset_for_command(program: &str) -> Option<AgentPreset> {
     let base = program
         .rsplit(['/', '\\'])
         .next()
@@ -333,9 +374,9 @@ pub fn agent_preset_for_command(program: &str) -> Option<(&'static str, &'static
         .unwrap_or(&base);
 
     match name {
-        "claude" | "claude-code" => Some((
-            "claude",
-            &[
+        "claude" | "claude-code" => Some(AgentPreset {
+            name: "claude",
+            allow_hosts: &[
                 "api.anthropic.com",
                 "*.anthropic.com",
                 "claude.ai",
@@ -343,10 +384,11 @@ pub fn agent_preset_for_command(program: &str) -> Option<(&'static str, &'static
                 "console.anthropic.com",
                 "statsig.anthropic.com",
             ],
-        )),
-        "codex" => Some((
-            "codex",
-            &[
+            passthrough_hosts: &[],
+        }),
+        "codex" => Some(AgentPreset {
+            name: "codex",
+            allow_hosts: &[
                 "api.openai.com",
                 "*.openai.com",
                 "chatgpt.com",
@@ -355,40 +397,150 @@ pub fn agent_preset_for_command(program: &str) -> Option<(&'static str, &'static
                 "*.oaistatic.com",
                 "*.oaiusercontent.com",
             ],
-        )),
-        "gemini" => Some((
-            "gemini",
-            &[
+            passthrough_hosts: &[],
+        }),
+        "gemini" => Some(AgentPreset {
+            name: "gemini",
+            allow_hosts: &[
                 "generativelanguage.googleapis.com",
                 "*.googleapis.com",
                 "accounts.google.com",
                 "oauth2.googleapis.com",
             ],
-        )),
-        "aider" => Some((
-            "aider",
-            &[
+            passthrough_hosts: &[],
+        }),
+        "aider" => Some(AgentPreset {
+            name: "aider",
+            allow_hosts: &[
                 "api.openai.com",
                 "api.anthropic.com",
                 "openrouter.ai",
                 "api.deepseek.com",
             ],
-        )),
-        "opencode" => Some((
-            "opencode",
-            &[
+            passthrough_hosts: &[],
+        }),
+        "opencode" => Some(AgentPreset {
+            name: "opencode",
+            allow_hosts: &[
                 "api.openai.com",
                 "api.anthropic.com",
                 "openrouter.ai",
                 "generativelanguage.googleapis.com",
             ],
-        )),
-        "goose" => Some((
-            "goose",
-            &["api.openai.com", "api.anthropic.com", "openrouter.ai"],
-        )),
+            passthrough_hosts: &[],
+        }),
+        "goose" => Some(AgentPreset {
+            name: "goose",
+            allow_hosts: &["api.openai.com", "api.anthropic.com", "openrouter.ai"],
+            passthrough_hosts: &[],
+        }),
+        "qwen" => Some(AgentPreset {
+            name: "qwen",
+            allow_hosts: &[
+                "dashscope.aliyuncs.com",
+                "dashscope-intl.aliyuncs.com",
+                "*.aliyuncs.com",
+                "api.openai.com",
+            ],
+            passthrough_hosts: &[],
+        }),
+        "cursor" => Some(AgentPreset {
+            name: "cursor",
+            allow_hosts: &[
+                "api2.cursor.sh",
+                "api3.cursor.sh",
+                "api4.cursor.sh",
+                "api5.cursor.sh",
+                "repo42.cursor.sh",
+                "*.cursor.sh",
+                "cursor.com",
+                "*.cursor.com",
+                "marketplace.cursorapi.com",
+                "cursor-cdn.com",
+                "download.todesktop.com",
+                "api.openai.com",
+                "api.anthropic.com",
+            ],
+            // Cursor Tab & codebase indexing require HTTP/2 streaming.
+            passthrough_hosts: &["api3.cursor.sh", "repo42.cursor.sh", "*.gcpp.cursor.sh"],
+        }),
+        "windsurf" => Some(AgentPreset {
+            name: "windsurf",
+            allow_hosts: &[
+                "server.self-serve.windsurf.com",
+                "*.windsurf.com",
+                "inference.codeium.com",
+                "*.codeium.com",
+                "*.codeiumdata.com",
+                "api.openai.com",
+                "api.anthropic.com",
+            ],
+            passthrough_hosts: &["inference.codeium.com"],
+        }),
+        "code" | "code-insiders" | "vscode" => Some(AgentPreset {
+            name: "vscode",
+            allow_hosts: &[
+                "update.code.visualstudio.com",
+                "marketplace.visualstudio.com",
+                "*.gallery.vsassets.io",
+                "*.gallerycdn.vsassets.io",
+                "*.vscode-cdn.net",
+                "github.com",
+                "api.github.com",
+                "*.githubcopilot.com",
+                "*.githubassets.com",
+                "*.avatars.githubusercontent.com",
+                "api.openai.com",
+                "api.anthropic.com",
+                "openrouter.ai",
+                "generativelanguage.googleapis.com",
+            ],
+            passthrough_hosts: &[],
+        }),
+        "antigravity" => Some(AgentPreset {
+            name: "antigravity",
+            allow_hosts: &[
+                "*.googleapis.com",
+                "accounts.google.com",
+                "oauth2.googleapis.com",
+            ],
+            passthrough_hosts: &[],
+        }),
         _ => None,
     }
+}
+
+/// Union of all known CLI + GUI preset hosts (used by the shared background `veil proxy` daemon).
+pub fn all_preset_hosts() -> (Vec<String>, Vec<String>) {
+    let mut allow = Vec::new();
+    let mut pass = Vec::new();
+    for name in [
+        "claude",
+        "codex",
+        "gemini",
+        "aider",
+        "opencode",
+        "goose",
+        "qwen",
+        "cursor",
+        "windsurf",
+        "vscode",
+        "antigravity",
+    ] {
+        if let Some(preset) = agent_preset_for_command(name) {
+            for h in preset.allow_hosts {
+                if !allow.iter().any(|x: &String| x.eq_ignore_ascii_case(h)) {
+                    allow.push((*h).to_string());
+                }
+            }
+            for h in preset.passthrough_hosts {
+                if !pass.iter().any(|x: &String| x.eq_ignore_ascii_case(h)) {
+                    pass.push((*h).to_string());
+                }
+            }
+        }
+    }
+    (allow, pass)
 }
 
 pub fn guess_domains_for_key(key: &str) -> Vec<String> {
@@ -656,18 +808,45 @@ EMPTY=
     }
 
     #[test]
+    fn test_merge_no_proxy_preserves_existing_without_duplicates() {
+        let merged = merge_no_proxy(Some("internal.corp, LOCALHOST, 10.0.0.1"));
+        assert!(merged.contains("localhost"));
+        assert!(merged.contains("127.0.0.1"));
+        assert!(merged.contains("::1"));
+        assert!(merged.contains("*.local"));
+        assert!(merged.contains("internal.corp"));
+        assert!(merged.contains("10.0.0.1"));
+        assert_eq!(
+            merged
+                .split(',')
+                .filter(|x| x.eq_ignore_ascii_case("localhost"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn test_agent_presets_match_paths_and_extensions() {
-        let (name, hosts) =
-            agent_preset_for_command(r"C:\Users\dev\AppData\Local\claude.EXE").unwrap();
-        assert_eq!(name, "claude");
-        assert!(hosts.contains(&"api.anthropic.com"));
+        let p = agent_preset_for_command(r"C:\Users\dev\AppData\Local\claude.EXE").unwrap();
+        assert_eq!(p.name, "claude");
+        assert!(p.allow_hosts.contains(&"api.anthropic.com"));
 
-        let (name, hosts) = agent_preset_for_command("/usr/local/bin/codex").unwrap();
-        assert_eq!(name, "codex");
-        assert!(hosts.contains(&"api.openai.com"));
-        assert!(hosts.contains(&"chatgpt.com"));
+        let p = agent_preset_for_command("/usr/local/bin/codex").unwrap();
+        assert_eq!(p.name, "codex");
+        assert!(p.allow_hosts.contains(&"api.openai.com"));
+        assert!(p.allow_hosts.contains(&"chatgpt.com"));
 
+        let cur = agent_preset_for_command("cursor.exe").unwrap();
+        assert!(cur.allow_hosts.contains(&"api2.cursor.sh"));
+        assert!(cur.passthrough_hosts.contains(&"api3.cursor.sh"));
+
+        let ws = agent_preset_for_command("windsurf").unwrap();
+        assert!(ws.allow_hosts.contains(&"inference.codeium.com"));
+
+        assert!(agent_preset_for_command("vscode").is_some());
+        assert!(agent_preset_for_command("antigravity").is_some());
         assert!(agent_preset_for_command("gemini").is_some());
+        assert!(agent_preset_for_command("qwen").is_some());
         assert!(agent_preset_for_command("curl").is_none());
     }
 }

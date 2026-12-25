@@ -99,6 +99,27 @@ veil protect         # auto-detects installed agents and adds shell wrappers
 
 Restart your terminal — from now on, typing plain **`claude`**, **`codex`**, or **`gemini`** automatically runs through `veil` with zero extra typing. Undo anytime with `veil unprotect`.
 
+### GUI Apps (Cursor, Windsurf, VS Code, Antigravity)
+
+Run these once to protect desktop-icon GUI editors seamlessly (with persistent CA trust, HTTP/2 passthrough, SSE streaming, WebSockets, and automatic `settings.json` backups):
+
+```bash
+veil ca install          # trust veil's user-scoped local Root CA (no admin needed on Windows/macOS)
+veil proxy start         # run shared loopback proxy at http://127.0.0.1:41990
+veil gui configure all   # patch Cursor, Windsurf, and VS Code settings.json (backed up)
+```
+
+Undo completely anytime with:
+```bash
+veil gui restore all
+veil proxy stop
+veil ca uninstall
+```
+
+### MCP Server Mode (read-only)
+
+Add `veil mcp` to any MCP client (Cursor, Windsurf, Claude Desktop, Antigravity) to expose safe status, audit, and secret-name tools (`veil_status`, `veil_audit`, `veil_list_secret_names`) — secret values are never exposed.
+
 ### Optional power-user commands
 
 ```bash
@@ -202,6 +223,10 @@ domains = ["api.stripe.com"]
 | `veil <cmd> [args...]` | Zero-config shorthand (`veil claude`, `veil codex`, `veil gemini`, `veil npm test`) with automatic API host presets |
 | `veil protect [agents...]` | Auto-detect installed agents and wrap them in your shell profile so plain `claude`/`codex` run behind `veil` |
 | `veil unprotect` | Cleanly remove shell wrappers added by `veil protect` |
+| `veil ca init\|install\|uninstall\|status\|path` | Manage the persistent user-scoped local Root CA for Electron/GUI apps |
+| `veil proxy start\|stop\|status` | Run the shared loopback proxy daemon (`127.0.0.1:41990`) for desktop-icon GUI apps |
+| `veil gui configure\|restore\|status [target]` | Safely patch/restore Cursor, Windsurf, or VS Code `settings.json` with automatic backup |
+| `veil mcp` | Read-only stdio MCP server (`veil_status`, `veil_audit`, `veil_list_secret_names`) |
 | `veil run [flags] -- <cmd>` | Advanced runner (`--sandbox`, `--allow-host`, `--allow-all-hosts`, `--no-preset`, `--no-auto-blind`, `--no-mask-env`, `--dry-run`, `-v`) |
 | `veil init [--force]` | Create a starter `veil.toml` (variable names only, never values) |
 | `veil demo` | Run the self-contained 5-check live attack/defense demo (offline) |
