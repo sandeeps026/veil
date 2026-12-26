@@ -3,3 +3,5 @@
 .env.*
 audit.jsonl
 *.pem
+__pycache__/
+*.pyc

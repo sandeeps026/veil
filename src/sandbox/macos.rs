@@ -14,17 +14,15 @@ pub fn probe_capabilities() -> CapabilityReport {
         job_objects: true, // process-group cleanup supported
         low_il: seatbelt_ok,
         appcontainer: seatbelt_ok,
-        note: "macOS Seatbelt (/usr/bin/sandbox-exec): job/low-il deny credential paths & restrict writes | appcontainer adds localhost-only network egress".to_string(),
+        note: "macOS Seatbelt (/usr/bin/sandbox-exec): job denies credential paths, low-il restricts writes | appcontainer adds localhost-only network egress".to_string(),
     }
 }
 
 pub fn spawn_and_wait(spec: &SpawnSpec) -> Result<i32> {
-    if spec.mode == SandboxMode::None || !Path::new(SANDBOX_EXEC_PATH).is_file() {
-        if spec.mode != SandboxMode::None {
-            eprintln!(
-                "veil: {SANDBOX_EXEC_PATH} not found; continuing with blinding + proxy only."
-            );
-        }
+    if spec.mode != SandboxMode::None && !Path::new(SANDBOX_EXEC_PATH).is_file() {
+        return Err(anyhow!("sandbox-exec unavailable. No command started. Use --sandbox none only if you accept proxy-only protection."));
+    }
+    if spec.mode == SandboxMode::None {
         let status = Command::new(&spec.program)
             .args(&spec.args)
             .current_dir(&spec.cwd)

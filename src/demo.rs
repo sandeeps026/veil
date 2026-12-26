@@ -73,13 +73,13 @@ pub async fn run_demo() -> Result<i32> {
     .await?;
 
     let placeholder = BlindEngine::generate_placeholder();
-    let blind = BlindEngine::from_entries(vec![SecretEntry {
+    let blind = BlindEngine::try_from_entries(vec![SecretEntry {
         env_name: DEMO_SECRET_NAME.into(),
         placeholder: placeholder.clone(),
         real_value: DEMO_REAL_SECRET.into(),
         allowed_domains: vec![GOOD_HOST.into()],
         source: "demo".into(),
-    }]);
+    }])?;
 
     let mut cfg = VeilConfig::default();
     cfg.egress.allow_all = false;

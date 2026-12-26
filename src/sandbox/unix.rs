@@ -13,11 +13,7 @@ pub fn probe_capabilities() -> CapabilityReport {
 
 pub fn spawn_and_wait(spec: &SpawnSpec) -> Result<i32> {
     if spec.mode != SandboxMode::None {
-        eprintln!(
-            "veil: sandbox mode '{}' not yet implemented on {}; continuing with credential blinding + proxy only.",
-            spec.mode.as_str(),
-            std::env::consts::OS
-        );
+        return Err(anyhow!("requested sandbox unsupported on this platform"));
     }
     let status = std::process::Command::new(&spec.program)
         .args(&spec.args)

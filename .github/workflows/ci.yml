@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 jobs:
   test:
@@ -22,10 +23,39 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run unit & integration tests
         run: cargo test --locked
       - name: Run self-contained live demo
         run: cargo run --locked -- demo
       - name: Check host sandbox capabilities
         run: cargo run --locked -- check
+      - name: Verify private CA creation and reload without installing trust
+        env:
+          VEIL_HOME: ${{ runner.temp }}/veil-ci-state
+        run: |
+          cargo run --locked -- ca init
+          cargo run --locked -- ca init
+          cargo run --locked -- status --json
+      - name: Validate dashboard and extension scripts
+        run: |
+          node --check dashboard/app.js
+          node --test tests/dashboard.test.cjs
+          node --check vscode-extension/extension.js
+          python scripts/package-extension.py
+      - name: Test loopback dashboard
+        shell: bash
+        run: |
+          binary=target/debug/veil
+          if [[ "$RUNNER_OS" = "Windows" ]]; then binary="$binary.exe"; fi
+          bash -n scripts/install.sh
+          python scripts/check-dashboard.py "$binary"
+      - name: Check PowerShell scripts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($file in 'scripts/install.ps1', 'dashboard/tray.ps1') {
+            $parseErrors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$parseErrors)
+            if ($parseErrors) { throw $parseErrors }
+          }

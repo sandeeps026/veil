@@ -1,6 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 
 use crate::audit::read_recent;
 use crate::ca::is_ca_trusted;
@@ -112,7 +114,14 @@ fn call_tool(tool: &str, args: &Value) -> std::result::Result<Value, (i32, Strin
                 .get("blocked_only")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let events = read_recent(None, tail.min(200), blocked_only)
+            let audit_path = crate::config::default_veil_home().join("veil.toml");
+            let cfg = if audit_path.is_file() {
+                crate::config::VeilConfig::load_file(&audit_path)
+                    .map_err(|_| (-32000, "invalid user configuration".to_owned()))?
+            } else {
+                Default::default()
+            };
+            let events = read_recent(cfg.audit.path.as_deref(), tail.clamp(1, 200), blocked_only)
                 .map_err(|e| (-32000, e.to_string()))?;
             Ok(tool_text_result(&json!({ "events": events })))
         }
@@ -133,9 +142,160 @@ fn tool_text_result(val: &Value) -> Value {
     })
 }
 
+pub fn client_config_paths() -> Vec<(&'static str, PathBuf)> {
+    let mut out = Vec::new();
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    if let Some(h) = home {
+        out.push(("cursor", h.join(".cursor").join("mcp.json")));
+        out.push(("claude-code", h.join(".claude.json")));
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        out.push((
+            "claude-desktop",
+            appdata.join("Claude").join("claude_desktop_config.json"),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+        out.push((
+            "claude-desktop",
+            h.join("Library")
+                .join("Application Support")
+                .join("Claude")
+                .join("claude_desktop_config.json"),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+        out.push((
+            "claude-desktop",
+            h.join(".config")
+                .join("Claude")
+                .join("claude_desktop_config.json"),
+        ));
+    }
+    out
+}
+
+pub fn upsert_mcp_entry(raw: &str, exe_path: &str) -> Result<String> {
+    let value = json!({"command":exe_path,"args":["mcp"]});
+    if let Some(old) = crate::jsonc::object(raw)?
+        .get("mcpServers")
+        .and_then(|v| v.get("veil"))
+    {
+        anyhow::ensure!(
+            old == &value,
+            "existing veil MCP entry differs. It was left untouched"
+        );
+        return Ok(raw.to_owned());
+    }
+    crate::jsonc::server(raw, Some(&value))
+}
+
+fn remove_mcp_entry(raw: &str, exe: &str) -> Result<(String, bool)> {
+    let obj = crate::jsonc::object(raw)?;
+    if obj.get("mcpServers").and_then(|v| v.get("veil"))
+        != Some(&json!({"command":exe,"args":["mcp"]}))
+    {
+        return Ok((raw.to_owned(), false));
+    }
+    Ok((crate::jsonc::server(raw, None)?, true))
+}
+
+pub fn install_mcp_clients() -> Result<Vec<(&'static str, PathBuf)>> {
+    let exe = std::env::current_exe()
+        .context("failed to resolve veil binary path")?
+        .to_string_lossy()
+        .into_owned();
+    let _tx = crate::storage::lock("mcp.lock")?;
+    let mut updates = Vec::new();
+    for (name, path) in client_config_paths() {
+        // Update existing client config files, or create Cursor's mcp.json if ~/.cursor exists.
+        let should_write =
+            path.is_file() || (name == "cursor" && path.parent().is_some_and(|p| p.is_dir()));
+        if !should_write {
+            continue;
+        }
+        let raw = if path.is_file() {
+            fs::read_to_string(&path)?
+        } else {
+            "{}\n".to_string()
+        };
+        let patched = upsert_mcp_entry(&raw, &exe)
+            .with_context(|| format!("failed to update {} ({})", name, path.display()))?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        updates.push((name, path, patched));
+    }
+    let mut updated = Vec::new();
+    for (name, path, patched) in updates {
+        crate::storage::replace(&path, patched.as_bytes())?;
+        updated.push((name, path));
+    }
+    Ok(updated)
+}
+
+pub fn uninstall_mcp_clients() -> Result<Vec<(&'static str, PathBuf)>> {
+    let _tx = crate::storage::lock("mcp.lock")?;
+    let mut removed = Vec::new();
+    for (name, path) in client_config_paths() {
+        if !path.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&path)?;
+        if let (cleaned, true) =
+            remove_mcp_entry(&raw, &std::env::current_exe()?.to_string_lossy())?
+        {
+            crate::storage::replace(&path, cleaned.as_bytes())?;
+            removed.push((name, path));
+        }
+    }
+    Ok(removed)
+}
+
+pub fn mcp_clients_status() -> Vec<(&'static str, PathBuf, bool)> {
+    let mut out = Vec::new();
+    for (name, path) in client_config_paths() {
+        if !path.is_file() {
+            continue;
+        }
+        let configured = fs::read_to_string(&path)
+            .ok()
+            .and_then(|r| serde_json::from_str::<Value>(&crate::gui::strip_jsonc(&r)).ok())
+            .and_then(|v| {
+                v.get("mcpServers")
+                    .and_then(|s| s.get("veil"))
+                    .map(|_| true)
+            })
+            .unwrap_or(false);
+        out.push((name, path, configured));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_upsert_and_remove_preserves_other_servers() {
+        let orig = r#"{"theme":"dark","mcpServers":{"github":{"command":"gh","args":[]}}}"#;
+        let patched = upsert_mcp_entry(orig, "C:\\veil\\veil.exe").unwrap();
+        let v: Value = serde_json::from_str(&patched).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert!(v["mcpServers"]["github"].is_object());
+        assert_eq!(v["mcpServers"]["veil"]["args"], json!(["mcp"]));
+
+        let (cleaned, changed) = remove_mcp_entry(&patched, "C:\\veil\\veil.exe").unwrap();
+        assert!(changed);
+        let v2: Value = serde_json::from_str(&cleaned).unwrap();
+        assert!(v2["mcpServers"]["github"].is_object());
+        assert!(v2["mcpServers"].get("veil").is_none());
+    }
 
     #[test]
     fn mcp_initialize_and_tools_list_return_valid_jsonrpc() {

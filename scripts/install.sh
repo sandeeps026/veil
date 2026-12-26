@@ -34,18 +34,19 @@ case "$ARCH" in
 esac
 
 ASSET="veil-${OS_TAG}-${ARCH_TAG}"
+command -v gh >/dev/null || { echo "Install GitHub CLI for release verification" >&2; exit 1; }
 if [[ "$VERSION" == "latest" ]]; then
-  URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
-else
-  URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
+  VERSION="$(gh release view --repo "$REPO" --json tagName --jq .tagName)"
 fi
-
+[[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected vMAJOR.MINOR.PATCH" >&2; exit 1; }
 mkdir -p "$INSTALL_DIR"
-TMP_BIN="${INSTALL_DIR}/veil.tmp.$$"
-echo "Downloading ${URL}..."
-curl -fsSL "$URL" -o "$TMP_BIN"
-chmod +x "$TMP_BIN"
-mv "$TMP_BIN" "${INSTALL_DIR}/veil"
+STAGE="$(mktemp -d "$INSTALL_DIR/.veil.XXXXXXXX")"
+TMP_BIN="$STAGE/$ASSET"
+trap 'rm -f "$TMP_BIN"; rmdir "$STAGE"' EXIT
+gh release download "$VERSION" --repo "$REPO" --pattern "$ASSET" --dir "$STAGE"
+gh attestation verify "$TMP_BIN" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$VERSION" --deny-self-hosted-runners
+chmod 755 "$TMP_BIN"
+mv "$TMP_BIN" "$INSTALL_DIR/veil"
 
 echo "Installed veil to ${INSTALL_DIR}/veil"
 if [[ ":$PATH:" != *":${INSTALL_DIR}:"* ]]; then

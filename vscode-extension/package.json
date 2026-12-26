@@ -1,0 +1,31 @@
+{
+  "name": "veil-local",
+  "displayName": "Veil Local",
+  "publisher": "veil-local",
+  "description": "Open the local Veil dashboard, check status and run offline proxy checks.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "engines": {"vscode": "^1.85.0"},
+  "extensionKind": ["ui"],
+  "main": "./extension.js",
+  "capabilities": {"untrustedWorkspaces": {"supported": false}, "virtualWorkspaces": {"supported": false}},
+  "contributes": {
+    "configuration": {
+      "title": "Veil",
+      "properties": {
+        "veil.executable": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Absolute path to your trusted Veil executable. Uses the default installer location when blank."
+        }
+      }
+    },
+    "commands": [
+      {"command":"veil.dashboard","title":"Veil: Open Local Dashboard"},
+      {"command":"veil.verify","title":"Veil: Run Offline Checks"},
+      {"command":"veil.status","title":"Veil: Show Local Status"},
+      {"command":"veil.validate","title":"Veil: Validate Configuration"}
+    ]
+  }
+}

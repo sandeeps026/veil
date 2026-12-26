@@ -116,6 +116,11 @@ pub fn probe_capabilities() -> CapabilityReport {
 
 pub fn spawn_and_wait(spec: &SpawnSpec) -> Result<i32> {
     let mode = spec.mode;
+    if matches!(mode, SandboxMode::AppContainer | SandboxMode::LowIl)
+        && landlock_abi_version().is_none()
+    {
+        return Err(anyhow!("Linux Landlock is unavailable. No command started. Choose --sandbox job for process limits and proxy routing only."));
+    }
     let plan = build_linux_landlock_plan(mode, &spec.cwd, &spec.extra_read_paths);
     let max_mem = spec.max_memory_mb;
     let max_procs = spec.max_processes;
@@ -135,14 +140,18 @@ pub fn spawn_and_wait(spec: &SpawnSpec) -> Result<i32> {
                         rlim_cur: bytes,
                         rlim_max: bytes,
                     };
-                    let _ = setrlimit(RLIMIT_AS, &rl);
+                    if setrlimit(RLIMIT_AS, &rl) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 if let Some(procs) = max_procs {
                     let rl = RLimit {
                         rlim_cur: procs as u64,
                         rlim_max: procs as u64,
                     };
-                    let _ = setrlimit(RLIMIT_NPROC, &rl);
+                    if setrlimit(RLIMIT_NPROC, &rl) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
 
                 // Always drop privilege escalation.
@@ -166,7 +175,10 @@ pub fn spawn_and_wait(spec: &SpawnSpec) -> Result<i32> {
 
 unsafe fn apply_landlock(plan: &super::policy::LinuxLandlockPlan) -> std::io::Result<()> {
     if landlock_abi_version().is_none() {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Landlock unavailable, requested sandbox cannot be applied",
+        ));
     }
 
     let attr = LandlockRulesetAttr {
@@ -188,7 +200,10 @@ unsafe fn apply_landlock(plan: &super::policy::LinuxLandlockPlan) -> std::io::Re
         } else {
             READ_EXEC_FILE_ACCESS
         };
-        add_path_rule(ruleset_fd, p, access);
+        if let Err(e) = add_path_rule(ruleset_fd, p, access) {
+            close(ruleset_fd);
+            return Err(e);
+        }
     }
     for p in &plan.read_write_paths {
         let access = if p.is_dir() {
@@ -196,7 +211,10 @@ unsafe fn apply_landlock(plan: &super::policy::LinuxLandlockPlan) -> std::io::Re
         } else {
             RW_FILE_ACCESS
         };
-        add_path_rule(ruleset_fd, p, access);
+        if let Err(e) = add_path_rule(ruleset_fd, p, access) {
+            close(ruleset_fd);
+            return Err(e);
+        }
     }
 
     let rc = syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32);
@@ -207,24 +225,35 @@ unsafe fn apply_landlock(plan: &super::policy::LinuxLandlockPlan) -> std::io::Re
     Ok(())
 }
 
-unsafe fn add_path_rule(ruleset_fd: i32, path: &Path, access: u64) {
+unsafe fn add_path_rule(ruleset_fd: i32, path: &Path, access: u64) -> std::io::Result<()> {
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-        return;
+        return Err(std::io::ErrorKind::InvalidInput.into());
     };
     let fd = open(cpath.as_ptr(), O_PATH | O_CLOEXEC);
     if fd < 0 {
-        return;
+        let err = std::io::Error::last_os_error();
+        return if err.kind() == std::io::ErrorKind::NotFound {
+            Ok(())
+        } else {
+            Err(err)
+        };
     }
     let rule = LandlockPathBeneathAttr {
         allowed_access: access,
         parent_fd: fd,
     };
-    let _ = syscall(
+    let result = syscall(
         SYS_LANDLOCK_ADD_RULE,
         ruleset_fd,
         LANDLOCK_RULE_PATH_BENEATH,
         &rule as *const _,
         0u32,
     );
+    let err = std::io::Error::last_os_error();
     close(fd);
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(err)
+    }
 }

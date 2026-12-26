@@ -94,7 +94,7 @@ pub fn probe_capabilities() -> CapabilityReport {
         job_objects: job_ok,
         low_il: low_il_ok,
         appcontainer: ac_ok,
-        note: "job = kill-on-close + resource caps | low-il = kernel no-write-up | appcontainer = kernel no-read & no-write outside workspace".to_string(),
+        note: "job = kill-on-close + resource caps | low-il = kernel no-write-up | appcontainer = restricted token with workspace access".to_string(),
     }
 }
 
@@ -166,6 +166,20 @@ fn create_job_object(
     Ok(OwnedHandle(h))
 }
 
+fn start_in_job(job: &OwnedHandle, pi: &PROCESS_INFORMATION) -> Result<()> {
+    unsafe {
+        if AssignProcessToJobObject(job.0, pi.hProcess) == 0 || ResumeThread(pi.hThread) == u32::MAX
+        {
+            let err = std::io::Error::last_os_error();
+            windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
+            return Err(anyhow!(
+                "failed to attach or resume sandboxed process: {err}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn spawn_in_job(spec: &SpawnSpec, job: &OwnedHandle) -> Result<i32> {
     let mut cmdline = build_cmdline(&spec.program, &spec.args);
     let env_block = build_env_block(&spec.env);
@@ -198,13 +212,7 @@ fn spawn_in_job(spec: &SpawnSpec, job: &OwnedHandle) -> Result<i32> {
 
     let _proc_h = OwnedHandle(pi.hProcess);
     let _thr_h = OwnedHandle(pi.hThread);
-    if unsafe { AssignProcessToJobObject(job.0, pi.hProcess) } == 0 {
-        return Err(anyhow!(
-            "AssignProcessToJobObject failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    unsafe { ResumeThread(pi.hThread) };
+    start_in_job(job, &pi)?;
     wait_for_exit(pi.hProcess)
 }
 
@@ -307,8 +315,7 @@ fn spawn_low_il(spec: &SpawnSpec, job: &OwnedHandle) -> Result<i32> {
 
     let _proc_h = OwnedHandle(pi.hProcess);
     let _thr_h = OwnedHandle(pi.hThread);
-    let _ = unsafe { AssignProcessToJobObject(job.0, pi.hProcess) };
-    unsafe { ResumeThread(pi.hThread) };
+    start_in_job(job, &pi)?;
     wait_for_exit(pi.hProcess)
 }
 
@@ -317,12 +324,18 @@ fn spawn_appcontainer(spec: &SpawnSpec, job: &OwnedHandle) -> Result<i32> {
 
     // Temporarily grant the AppContainer SID access ONLY to the working directory,
     // and revoke it automatically when this scope exits.
-    let _acl_guard = grant_workspace_access(&spec.cwd, ac_sid.0);
+    let acl_guard = grant_workspace_access(&spec.cwd, ac_sid.0, FILE_ALL_GENERIC);
+    anyhow::ensure!(
+        acl_guard.applied,
+        "failed to grant AppContainer workspace access"
+    );
+    let mut extra = Vec::new();
+    for path in &spec.extra_read_paths {
+        let guard = grant_workspace_access(path, ac_sid.0, 0x8000_0000);
+        anyhow::ensure!(guard.applied, "failed to grant session certificate access");
+        extra.push(guard);
+    }
 
-    // Grant internetClient + privateNetworkClientServer? Only grant privateNetworkClientServer
-    //? Wait: to reach localhost proxy cleanly on Windows AppContainer without admin loopback exemption,
-    // we pass internetClient capability if requested; note ~/.ssh, ~/.aws, ~/.claude/.credentials.json
-    // remain 100% kernel-denied for read & write!
     let mut attr_size: usize = 0;
     unsafe {
         InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
@@ -393,8 +406,7 @@ fn spawn_appcontainer(spec: &SpawnSpec, job: &OwnedHandle) -> Result<i32> {
 
     let _proc_h = OwnedHandle(pi.hProcess);
     let _thr_h = OwnedHandle(pi.hThread);
-    let _ = unsafe { AssignProcessToJobObject(job.0, pi.hProcess) };
-    unsafe { ResumeThread(pi.hThread) };
+    start_in_job(job, &pi)?;
     wait_for_exit(pi.hProcess)
 }
 
@@ -495,7 +507,7 @@ impl Drop for AclGuard {
     }
 }
 
-fn grant_workspace_access(path: &Path, sid: *mut std::ffi::c_void) -> AclGuard {
+fn grant_workspace_access(path: &Path, sid: *mut std::ffi::c_void, rights: u32) -> AclGuard {
     let path_wide = to_wide(&path.to_string_lossy());
     let mut applied = false;
     unsafe {
@@ -513,7 +525,7 @@ fn grant_workspace_access(path: &Path, sid: *mut std::ffi::c_void) -> AclGuard {
         ) == 0
         {
             let mut ea: EXPLICIT_ACCESS_W = std::mem::zeroed();
-            ea.grfAccessPermissions = FILE_ALL_GENERIC;
+            ea.grfAccessPermissions = rights;
             ea.grfAccessMode = GRANT_ACCESS;
             ea.grfInheritance = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
             ea.Trustee = TRUSTEE_W {
@@ -584,7 +596,9 @@ fn build_cmdline(program: &str, args: &[String]) -> Vec<u16> {
 
 fn build_env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
     let mut block = Vec::new();
-    for (k, v) in env {
+    let mut vars = env.iter().collect::<Vec<_>>();
+    vars.sort_by_cached_key(|(k, _)| k.to_uppercase());
+    for (k, v) in vars {
         let entry = format!("{k}={v}");
         block.extend(OsStr::new(&entry).encode_wide());
         block.push(0);

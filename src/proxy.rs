@@ -4,11 +4,11 @@ use http::{
     header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
 };
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::HashMap;
@@ -28,8 +28,6 @@ use crate::audit::AuditLogger;
 use crate::blind::{BlindEngine, OutboundAction, StreamScrubber};
 use crate::ca::VeilCa;
 use crate::config::{strip_port, VeilConfig};
-
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 type BoxBody = UnsyncBoxBody<Bytes, hyper::Error>;
 
@@ -126,9 +124,13 @@ pub struct ProxyOptions {
     pub bind_addr: Option<SocketAddr>,
 }
 
+type H2Sender = hyper::client::conn::http2::SendRequest<Full<Bytes>>;
 struct ProxyState {
+    http_connector: TlsConnector,
+    h2_pool: tokio::sync::Mutex<HashMap<(String, u16), H2Sender>>,
+    deadline: Duration,
     config: VeilConfig,
-    blind: BlindEngine,
+    credentials: tokio::sync::Mutex<(BlindEngine, std::time::Instant)>,
     audit: AuditLogger,
     ca: Arc<VeilCa>,
     host_overrides: HashMap<String, SocketAddr>,
@@ -136,6 +138,23 @@ struct ProxyState {
     proxy_addr: SocketAddr,
 }
 
+impl ProxyState {
+    async fn credentials(&self) -> Result<BlindEngine> {
+        let mut snapshot = self.credentials.lock().await;
+        let seconds = self.config.egress.vault_refresh_secs;
+        if seconds != 0
+            && snapshot.1.elapsed() >= Duration::from_secs(seconds)
+            && snapshot.0.secrets().iter().any(|s| s.source == "vault")
+        {
+            let previous = snapshot.0.clone();
+            let updated =
+                tokio::task::spawn_blocking(move || previous.refresh_vault(crate::vault::get))
+                    .await??;
+            *snapshot = (updated, std::time::Instant::now());
+        }
+        Ok(snapshot.0.clone())
+    }
+}
 pub struct VeilProxy {
     addr: SocketAddr,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -165,9 +184,17 @@ impl VeilProxy {
             .with_context(|| format!("failed to bind veil proxy on {bind_to}"))?;
         let addr = listener.local_addr()?;
 
+        let permits = Arc::new(tokio::sync::Semaphore::new(
+            opts.config.egress.max_connections,
+        ));
+        let mut http_cfg = client_cfg.clone();
+        http_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let state = Arc::new(ProxyState {
+            http_connector: TlsConnector::from(Arc::new(http_cfg)),
+            h2_pool: Default::default(),
+            deadline: Duration::from_secs(opts.config.egress.timeout_secs),
             config: opts.config,
-            blind: opts.blind,
+            credentials: tokio::sync::Mutex::new((opts.blind, std::time::Instant::now())),
             audit: opts.audit,
             ca: opts.ca,
             host_overrides: opts.host_overrides,
@@ -183,8 +210,10 @@ impl VeilProxy {
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, _peer)) => {
+                                let Ok(permit)=permits.clone().try_acquire_owned() else{drop(stream);continue};
                                 let st = Arc::clone(&state);
                                 tokio::spawn(async move {
+                                    let _permit=permit;
                                     let _ = handle_client_conn(stream, st).await;
                                 });
                             }
@@ -226,7 +255,7 @@ impl Drop for VeilProxy {
 
 async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()> {
     let mut peek_buf = [0u8; 4096];
-    let n = stream.peek(&mut peek_buf).await?;
+    let n = timeout(state.deadline, stream.peek(&mut peek_buf)).await??;
     if n == 0 {
         return Ok(());
     }
@@ -235,12 +264,15 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Re
         let mut req_bytes = Vec::new();
         let mut tmp = [0u8; 1024];
         loop {
-            let read = stream.read(&mut tmp).await?;
+            let read = timeout(state.deadline, stream.read(&mut tmp)).await??;
             if read == 0 {
                 return Ok(());
             }
             req_bytes.extend_from_slice(&tmp[..read]);
-            if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") || req_bytes.len() > 16384 {
+            if req_bytes.len() > 16384 {
+                return Err(anyhow!("oversized CONNECT header"));
+            }
+            if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
             }
         }
@@ -287,8 +319,23 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Re
 
         // TLS passthrough for explicitly pinned / HTTP/2 IDE backends (no MITM).
         if state.config.is_passthrough_host(&host) {
+            if !state.config.egress.allow_uninspected_streams {
+                state.audit.record(
+                    "request_blocked",
+                    Some(&host),
+                    None,
+                    Some("uninspected TLS disabled"),
+                    true,
+                );
+                stream
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await?;
+                return Ok(());
+            }
             let connect_fut = connect_upstream(&state, &host, port);
-            let mut upstream = match timeout(UPSTREAM_TIMEOUT, connect_fut).await {
+            let mut upstream = match timeout(state.deadline, connect_fut).await {
                 Ok(Ok(s)) => s,
                 _ => {
                     let msg = format!("veil passthrough connect to {host}:{port} failed\n");
@@ -318,9 +365,10 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Re
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
 
-        let server_cfg = state.ca.server_config_for_host(&host)?;
+        let mut server_cfg = state.ca.server_config_for_host(&host)?;
+        Arc::make_mut(&mut server_cfg).alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let acceptor = TlsAcceptor::from(server_cfg);
-        let tls_stream = match acceptor.accept(stream).await {
+        let tls_stream = match timeout(state.deadline, acceptor.accept(stream)).await? {
             Ok(s) => s,
             Err(e) => {
                 state.audit.record(
@@ -334,6 +382,7 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Re
             }
         };
 
+        let h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
         let host_arc = Arc::new(host);
         let io = TokioIo::new(tls_stream);
         let svc = service_fn(move |req: Request<Incoming>| {
@@ -341,6 +390,13 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Re
             let h = Arc::clone(&host_arc);
             async move { Ok::<_, Infallible>(forward_http(req, &h, port, true, st).await) }
         });
+        if h2 {
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .max_concurrent_streams(16)
+                .serve_connection(io, svc)
+                .await;
+            return Ok(());
+        }
         // Enable upgrades so WebSocket `101 Switching Protocols` works over MITM TLS.
         let _ = server_http1::Builder::new()
             .serve_connection(io, svc)
@@ -417,8 +473,59 @@ async fn forward_http(
     is_tls: bool,
     state: Arc<ProxyState>,
 ) -> Response<BoxBody> {
+    // Recheck on each message, including multiplexed requests after grant expiry.
+    if !state.config.is_host_allowed(host) || req.method() == Method::CONNECT {
+        state.audit.record(
+            "request_blocked",
+            Some(host),
+            None,
+            Some("request not permitted"),
+            true,
+        );
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "policy-denied",
+            "Request denied by policy",
+        );
+    }
+    if is_tls
+        && req.uri().authority().is_some_and(|a| {
+            !a.host().trim_matches(['[', ']']).eq_ignore_ascii_case(host)
+                || a.port_u16().unwrap_or(443) != port
+        })
+    {
+        return error_response(
+            StatusCode::MISDIRECTED_REQUEST,
+            "authority-mismatch",
+            "Use a new tunnel for this host",
+        );
+    }
+    if !state.config.egress.allow_uninspected_streams
+        && req
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "opaque-request",
+            "encoded requests disabled by policy",
+        );
+    }
+    // Pin one snapshot through injection and the complete response, including SSE.
+    let Ok(blind) = state.credentials().await else {
+        state
+            .audit
+            .record("vault_unavailable", Some(host), None, None, true);
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "vault-unavailable",
+            "Cannot refresh vault credentials",
+        );
+    };
     let ws_upgrade = is_websocket_upgrade(req.headers());
     let method: Method = req.method().clone();
+    let is_head = method == Method::HEAD;
 
     // 1. Inspect URI path + query.
     let path_and_query = req
@@ -426,10 +533,7 @@ async fn forward_http(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let clean_path_and_query = match state
-        .blind
-        .inspect_and_inject(host, path_and_query.as_bytes())
-    {
+    let clean_path_and_query = match blind.inspect_and_inject(host, path_and_query.as_bytes()) {
         OutboundAction::Block {
             reason,
             secret_name,
@@ -475,7 +579,7 @@ async fn forward_http(
         if skip {
             continue;
         }
-        match state.blind.inspect_and_inject(host, value.as_bytes()) {
+        match blind.inspect_and_inject(host, value.as_bytes()) {
             OutboundAction::Block {
                 reason,
                 secret_name,
@@ -506,7 +610,13 @@ async fn forward_http(
         }
     }
 
-    if !out_headers.contains_key(header::HOST) {
+    // Forward exactly the authority selected by the policy.
+    {
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
         let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) {
             host.to_string()
         } else {
@@ -539,6 +649,13 @@ async fn forward_http(
 
     // 3. Handle WebSocket Upgrade bidirectionally (no body buffering, no idle timeout).
     if ws_upgrade {
+        if !state.config.egress.allow_uninspected_streams {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "websocket-disabled",
+                "WebSocket streams disabled by policy",
+            );
+        }
         let client_upgrade = hyper::upgrade::on(&mut req);
         let mut out_req = Request::builder().method(method).uri(uri);
         for (k, v) in out_headers.iter() {
@@ -563,7 +680,7 @@ async fn forward_http(
             false,
         );
 
-        let tcp = match timeout(UPSTREAM_TIMEOUT, connect_upstream(&state, host, port)).await {
+        let tcp = match timeout(state.deadline, connect_upstream(&state, host, port)).await {
             Ok(Ok(s)) => s,
             _ => {
                 return error_response(
@@ -578,7 +695,7 @@ async fn forward_http(
             let Ok(sni) = ServerName::try_from(host.to_string()) else {
                 return error_response(StatusCode::BAD_GATEWAY, "invalid-sni", "invalid SNI\n");
             };
-            let tls = match timeout(UPSTREAM_TIMEOUT, state.tls_connector.connect(sni, tcp)).await {
+            let tls = match timeout(state.deadline, state.tls_connector.connect(sni, tcp)).await {
                 Ok(Ok(t)) => t,
                 _ => {
                     return error_response(
@@ -588,7 +705,7 @@ async fn forward_http(
                     );
                 }
             };
-            match send_http1_with_upgrades(TokioIo::new(tls), out_req).await {
+            match send_http1_with_upgrades(state.deadline, TokioIo::new(tls), out_req).await {
                 Ok(r) => r,
                 Err(e) => {
                     return error_response(
@@ -599,7 +716,7 @@ async fn forward_http(
                 }
             }
         } else {
-            match send_http1_with_upgrades(TokioIo::new(tcp), out_req).await {
+            match send_http1_with_upgrades(state.deadline, TokioIo::new(tcp), out_req).await {
                 Ok(r) => r,
                 Err(e) => {
                     return error_response(
@@ -612,12 +729,18 @@ async fn forward_http(
         };
 
         let status = upstream_resp.status();
+        if status != StatusCode::SWITCHING_PROTOCOLS {
+            return checked_response(upstream_resp, false, state, host, blind).await;
+        }
         let mut resp_builder = Response::builder().status(status);
         for (k, v) in upstream_resp.headers() {
-            resp_builder = resp_builder.header(k, v);
+            let (clean, _) = blind.scrub_response(v.as_bytes());
+            if let Ok(hv) = HeaderValue::from_bytes(&clean) {
+                resp_builder = resp_builder.header(k, hv);
+            }
         }
 
-        if status == StatusCode::SWITCHING_PROTOCOLS {
+        {
             let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
             tokio::spawn(async move {
                 if let Ok((client_io, upstream_io)) =
@@ -632,38 +755,39 @@ async fn forward_http(
                 .body(full_body(Bytes::new()))
                 .expect("ws 101 response");
         }
-
-        let body_bytes = upstream_resp
-            .into_body()
-            .collect()
-            .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default();
-        return resp_builder
-            .body(full_body(body_bytes))
-            .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "ws-error", ""));
     }
-
-    // 4. Collect and inspect standard request body.
-    let body_bytes = match req.into_body().collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(e) => {
+    let limit = state.config.egress.max_body_bytes;
+    let body_bytes = match timeout(
+        state.deadline,
+        Limited::new(req.into_body(), limit).collect(),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body.to_bytes(),
+        Ok(Err(e)) if e.is::<LengthLimitError>() => {
             return error_response(
-                StatusCode::BAD_GATEWAY,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body-too-large",
+                "request exceeds inspection limit",
+            )
+        }
+        Ok(Err(_)) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
                 "body-read-error",
-                &format!("failed to read request body: {e}\n"),
-            );
+                "invalid request body",
+            )
+        }
+        Err(_) => {
+            return error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "body-timeout",
+                "request body timed out",
+            )
         }
     };
-    if body_bytes.len() > state.config.egress.max_body_bytes {
-        return error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "body-too-large",
-            "request body exceeds veil inspection limit\n",
-        );
-    }
 
-    let final_body = match state.blind.inspect_and_inject(host, &body_bytes) {
+    let final_body = match blind.inspect_and_inject(host, &body_bytes) {
         OutboundAction::Block {
             reason,
             secret_name,
@@ -716,8 +840,28 @@ async fn forward_http(
         .audit
         .record("request_allowed", Some(host), None, None, false);
 
+    let pool_key = (host.to_ascii_lowercase(), port);
+    if is_tls {
+        let cached = state
+            .h2_pool
+            .lock()
+            .await
+            .get(&pool_key)
+            .filter(|s| !s.is_closed())
+            .cloned();
+        if let Some(sender) = cached {
+            return match timeout(state.deadline, send_h2(sender, out_req)).await {
+                Ok(Ok(resp)) => checked_response(resp, is_head, state, host, blind).await,
+                _ => error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream-error",
+                    "HTTP/2 request failed",
+                ),
+            };
+        }
+    }
     // 5. Connect & send upstream request (with timeout on handshake & headers only).
-    let tcp = match timeout(UPSTREAM_TIMEOUT, connect_upstream(&state, host, port)).await {
+    let tcp = match timeout(state.deadline, connect_upstream(&state, host, port)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return error_response(
@@ -747,8 +891,8 @@ async fn forward_http(
             }
         };
         let tls = match timeout(
-            UPSTREAM_TIMEOUT,
-            state.tls_connector.connect(server_name, tcp),
+            state.deadline,
+            state.http_connector.connect(server_name, tcp),
         )
         .await
         {
@@ -768,12 +912,31 @@ async fn forward_http(
                 );
             }
         };
-        match timeout(UPSTREAM_TIMEOUT, send_http1(TokioIo::new(tls), out_req)).await {
+        let send = async {
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return send_http1(TokioIo::new(tls), out_req).await;
+            }
+            let (sender, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                    .await?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            {
+                let mut pool = state.h2_pool.lock().await;
+                pool.retain(|_, s| !s.is_closed());
+                if pool.len() < 32 {
+                    pool.insert(pool_key, sender.clone());
+                }
+            }
+            send_h2(sender, out_req).await
+        };
+        match timeout(state.deadline, send).await {
             Ok(r) => r,
             Err(_) => Err(anyhow!("upstream HTTP request timed out")),
         }
     } else {
-        match timeout(UPSTREAM_TIMEOUT, send_http1(TokioIo::new(tcp), out_req)).await {
+        match timeout(state.deadline, send_http1(TokioIo::new(tcp), out_req)).await {
             Ok(r) => r,
             Err(_) => Err(anyhow!("upstream HTTP request timed out")),
         }
@@ -790,6 +953,15 @@ async fn forward_http(
         }
     };
 
+    checked_response(resp, is_head, state, host, blind).await
+}
+async fn checked_response(
+    resp: Response<Incoming>,
+    is_head: bool,
+    state: Arc<ProxyState>,
+    host: &str,
+    blind: BlindEngine,
+) -> Response<BoxBody> {
     // 6. Decide streaming vs buffered response scrubbing.
     let status = resp.status();
     let resp_headers = resp.headers().clone();
@@ -803,18 +975,48 @@ async fn forward_http(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok());
 
-    let is_sse = content_type.contains("text/event-stream");
-    let is_binary = is_binary_content_type(&content_type);
-    let is_too_large = content_len.is_some_and(|n| n > state.config.egress.max_body_bytes);
+    let is_bodiless = is_head
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+        || status.is_informational();
+    let is_sse = !is_bodiless && content_type.contains("text/event-stream");
+    let encoded = resp_headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+    let is_binary = !is_bodiless && (encoded || is_binary_content_type(&content_type));
+    if is_binary {
+        let allowed = state.config.egress.allow_uninspected_streams;
+        state.audit.record(
+            if allowed {
+                "opaque_stream"
+            } else {
+                "request_blocked"
+            },
+            Some(host),
+            None,
+            Some("binary or encoded response"),
+            !allowed,
+        );
+        if !allowed {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "opaque-response",
+                "uninspected responses disabled by policy",
+            );
+        }
+    }
+    let is_too_large =
+        !is_bodiless && content_len.is_some_and(|n| n > state.config.egress.max_body_bytes);
 
     let mut scrubbed_any: Vec<String> = Vec::new();
     let mut builder = Response::builder().status(status);
     for (k, v) in resp_headers.iter() {
         let lower = k.as_str().to_ascii_lowercase();
-        if is_hop_by_hop(&lower) || (!is_binary && !is_too_large && lower == "content-length") {
+        let preserve_cl = is_bodiless || is_binary;
+        if is_hop_by_hop(&lower) || (!preserve_cl && lower == "content-length") {
             continue;
         }
-        let (clean_val, scrubbed_hdr) = state.blind.scrub_response(v.as_bytes());
+        let (clean_val, scrubbed_hdr) = blind.scrub_response(v.as_bytes());
         for s in scrubbed_hdr {
             if !scrubbed_any.contains(&s) {
                 scrubbed_any.push(s);
@@ -834,11 +1036,18 @@ async fn forward_http(
         );
     }
 
-    // 6a. SSE / streaming text: zero-buffering cross-chunk secret scrubbing!
-    if is_sse {
+    // 6a. Bodiless responses (`HEAD`, `204`, `304`, `1xx`): preserve headers, never add a body!
+    if is_bodiless {
+        return builder.body(full_body(Bytes::new())).unwrap_or_else(|_| {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "build-error", "")
+        });
+    }
+
+    // 6b. SSE / streaming text: zero-buffering cross-chunk secret scrubbing!
+    if !is_binary && (is_sse || is_too_large || content_len.is_none()) {
         let body = StreamScrubBody {
             inner: resp.into_body(),
-            scrubber: state.blind.stream_scrubber(),
+            scrubber: blind.stream_scrubber(),
             audit: state.audit.clone(),
             host: host.to_string(),
             flushed: false,
@@ -849,8 +1058,8 @@ async fn forward_http(
         });
     }
 
-    // 6b. Binary or oversized responses: stream straight through without OOM.
-    if is_binary || is_too_large {
+    // Opaque payloads require explicit policy handling above.
+    if is_binary {
         return builder
             .body(resp.into_body().boxed_unsync())
             .unwrap_or_else(|_| {
@@ -859,18 +1068,23 @@ async fn forward_http(
     }
 
     // 6c. Standard buffered text/JSON response scrubbing with exact Content-Length.
-    let resp_bytes = match resp.into_body().collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(e) => {
+    let resp_bytes = match timeout(
+        state.deadline,
+        Limited::new(resp.into_body(), state.config.egress.max_body_bytes).collect(),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c.to_bytes(),
+        _ => {
             return error_response(
                 StatusCode::BAD_GATEWAY,
                 "response-read-error",
-                &format!("failed to read upstream response: {e}\n"),
-            );
+                "invalid or timed out response",
+            )
         }
     };
 
-    let (clean_body, scrubbed_body) = state.blind.scrub_response(&resp_bytes);
+    let (clean_body, scrubbed_body) = blind.scrub_response(&resp_bytes);
     let mut body_scrubbed_new = Vec::new();
     for s in scrubbed_body {
         if !scrubbed_any.contains(&s) {
@@ -900,6 +1114,29 @@ async fn forward_http(
         .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "build-error", ""))
 }
 
+async fn send_h2(
+    mut sender: H2Sender,
+    mut req: Request<Full<Bytes>>,
+) -> Result<Response<Incoming>> {
+    let authority = req
+        .headers_mut()
+        .remove(header::HOST)
+        .context("missing authority")?;
+    req.headers_mut().remove(header::CONNECTION);
+    *req.uri_mut() = Uri::builder()
+        .scheme("https")
+        .authority(authority.to_str()?)
+        .path_and_query(
+            req.uri()
+                .path_and_query()
+                .context("missing request path")?
+                .clone(),
+        )
+        .build()?;
+    *req.version_mut() = http::Version::HTTP_2;
+    sender.ready().await?;
+    Ok(sender.send_request(req).await?)
+}
 async fn send_http1<IO>(io: IO, req: Request<Full<Bytes>>) -> Result<Response<Incoming>>
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
@@ -913,6 +1150,7 @@ where
 }
 
 async fn send_http1_with_upgrades<IO>(
+    deadline: Duration,
     io: IO,
     req: Request<Full<Bytes>>,
 ) -> Result<Response<Incoming>>
@@ -923,7 +1161,7 @@ where
     tokio::spawn(async move {
         let _ = conn.with_upgrades().await;
     });
-    let resp = sender.send_request(req).await?;
+    let resp = timeout(deadline, sender.send_request(req)).await??;
     Ok(resp)
 }
 
@@ -1002,44 +1240,33 @@ fn is_hop_by_hop(lower_name: &str) -> bool {
 }
 
 fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16)> {
-    let trimmed = authority.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!("empty CONNECT authority"));
-    }
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        let (ip, after) = rest
-            .split_once(']')
-            .ok_or_else(|| anyhow!("invalid IPv6 authority"))?;
-        let port = match after.strip_prefix(':') {
-            Some(p) => p.parse::<u16>()?,
-            None => default_port,
-        };
-        return Ok((ip.to_string(), port));
-    }
-    if let Some((h, p)) = trimmed.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return Ok((h.to_ascii_lowercase(), port));
-        }
-    }
-    Ok((trimmed.to_ascii_lowercase(), default_port))
+    let authority: http::uri::Authority = authority.trim().parse()?;
+    anyhow::ensure!(
+        !authority.as_str().contains('@') && !authority.host().is_empty(),
+        "invalid proxy host"
+    );
+    let host = authority.host();
+    let port = if host.len() == authority.as_str().len() {
+        default_port
+    } else {
+        authority.port_u16().context("invalid port")?
+    };
+    anyhow::ensure!(port > 0, "invalid port");
+    let host = strip_port(host).trim_end_matches('.').to_ascii_lowercase();
+    anyhow::ensure!(!host.is_empty(), "empty hostname");
+    Ok((host, port))
 }
 
 fn extract_plain_http_target(req: &Request<Incoming>) -> Result<(String, u16)> {
-    if let Some(host) = req.uri().host() {
-        let port = req.uri().port_u16().unwrap_or(80);
-        return Ok((host.to_ascii_lowercase(), port));
+    if let Some(a) = req.uri().authority() {
+        return parse_host_port(a.as_str(), 80);
     }
-    let host_hdr = req
+    let hdr = req
         .headers()
         .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| anyhow!("missing Host header"))?;
-    let host = strip_port(host_hdr).to_ascii_lowercase();
-    let port = host_hdr
-        .rsplit_once(':')
-        .and_then(|(_, p)| p.parse::<u16>().ok())
-        .unwrap_or(80);
-    Ok((host, port))
+        .context("missing host")?
+        .to_str()?;
+    parse_host_port(hdr, 80)
 }
 
 #[cfg(test)]
@@ -1069,5 +1296,429 @@ mod tests {
         assert!(is_binary_content_type("application/octet-stream"));
         assert!(!is_binary_content_type("text/event-stream"));
         assert!(!is_binary_content_type("application/json"));
+    }
+
+    #[tokio::test]
+    async fn sse_streaming_scrubs_split_secret_across_chunks() {
+        let server_ca = Arc::new(VeilCa::generate_ephemeral().unwrap());
+        let veil_ca = Arc::new(VeilCa::generate_ephemeral().unwrap());
+        let host = "sse.good.local";
+        let secret = "sk_live_STREAM_SPLIT_777";
+        let placeholder = "__VEIL_sse000111222__";
+
+        // Mock HTTPS server sending a chunked SSE stream with the secret split in half!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(server_ca.server_config_for_host(host).unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = tls.read(&mut req_buf).await;
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            tls.write_all(hdr.as_bytes()).await.unwrap();
+            let part1 = b"data: token=sk_live_STREAM_";
+            let part2 = b"SPLIT_777\n\n";
+            tls.write_all(format!("{:x}\r\n", part1.len()).as_bytes())
+                .await
+                .unwrap();
+            tls.write_all(part1).await.unwrap();
+            tls.write_all(b"\r\n").await.unwrap();
+            tls.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            tls.write_all(format!("{:x}\r\n", part2.len()).as_bytes())
+                .await
+                .unwrap();
+            tls.write_all(part2).await.unwrap();
+            tls.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let mut cfg = VeilConfig::default();
+        cfg.egress.allow = vec![host.into()];
+        let blind = BlindEngine::from_entries(vec![crate::blind::SecretEntry {
+            env_name: "STREAM_KEY".into(),
+            placeholder: placeholder.into(),
+            real_value: secret.into(),
+            allowed_domains: vec![host.into()],
+            source: "test".into(),
+        }]);
+        let proxy = VeilProxy::start(ProxyOptions {
+            config: cfg,
+            blind,
+            audit: AuditLogger::in_memory("sse-test".into()),
+            ca: Arc::clone(&veil_ca),
+            host_overrides: HashMap::from([(host.into(), addr)]),
+            extra_roots: vec![server_ca.cert_der()],
+            bind_addr: None,
+        })
+        .await
+        .unwrap();
+
+        let mut tcp = TcpStream::connect(proxy.addr()).await.unwrap();
+        let connect = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+        tcp.write_all(connect.as_bytes()).await.unwrap();
+        let mut cbuf = [0u8; 256];
+        let n = tcp.read(&mut cbuf).await.unwrap();
+        assert!(String::from_utf8_lossy(&cbuf[..n]).starts_with("HTTP/1.1 200"));
+
+        let mut roots = RootCertStore::empty();
+        roots.add(veil_ca.cert_der()).unwrap();
+        let connector = TlsConnector::from(Arc::new(
+            ClientConfig::builder_with_provider(crate::ca::tls_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ));
+        let tls = connector
+            .connect(ServerName::try_from(host.to_string()).unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/stream")
+            .header(header::HOST, host)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains(secret), "raw secret leaked in SSE: {text}");
+        assert!(
+            text.contains(placeholder),
+            "placeholder missing in SSE: {text}"
+        );
+        proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tls_passthrough_tunnels_without_mitm() {
+        let server_ca = Arc::new(VeilCa::generate_ephemeral().unwrap());
+        let veil_ca = Arc::new(VeilCa::generate_ephemeral().unwrap());
+        let host = "pinned.ide.local";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(server_ca.server_config_for_host(host).unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).await;
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let mut cfg = VeilConfig::default();
+        cfg.egress.passthrough = vec![host.into()];
+        let proxy = VeilProxy::start(ProxyOptions {
+            config: cfg,
+            blind: BlindEngine::from_entries(vec![]),
+            audit: AuditLogger::in_memory("pt-test".into()),
+            ca: veil_ca, // Client will NOT trust veil_ca — proves zero MITM!
+            host_overrides: HashMap::from([(host.into(), addr)]),
+            extra_roots: vec![],
+            bind_addr: None,
+        })
+        .await
+        .unwrap();
+
+        let mut tcp = TcpStream::connect(proxy.addr()).await.unwrap();
+        tcp.write_all(
+            format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut cbuf = [0u8; 256];
+        let n = tcp.read(&mut cbuf).await.unwrap();
+        assert!(String::from_utf8_lossy(&cbuf[..n]).starts_with("HTTP/1.1 200"));
+
+        // Trust ONLY the mock server CA (NOT veil CA) — succeeds only if true TLS passthrough!
+        let mut roots = RootCertStore::empty();
+        roots.add(server_ca.cert_der()).unwrap();
+        let connector = TlsConnector::from(Arc::new(
+            ClientConfig::builder_with_provider(crate::ca::tls_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ));
+        let mut tls = connector
+            .connect(ServerName::try_from(host.to_string()).unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        tls.read_to_end(&mut out).await.unwrap();
+        assert!(String::from_utf8_lossy(&out).ends_with("ok"));
+        proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn head_response_preserves_content_length_without_body() {
+        let server_ca = Arc::new(VeilCa::generate_ephemeral().unwrap());
+        let veil_ca = Arc::new(VeilCa::generate_ephemeral().unwrap());
+        let host = "head.good.local";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(server_ca.server_config_for_host(host).unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).await;
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4242\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let mut cfg = VeilConfig::default();
+        cfg.egress.allow = vec![host.into()];
+        let proxy = VeilProxy::start(ProxyOptions {
+            config: cfg,
+            blind: BlindEngine::from_entries(vec![]),
+            audit: AuditLogger::in_memory("head-test".into()),
+            ca: Arc::clone(&veil_ca),
+            host_overrides: HashMap::from([(host.into(), addr)]),
+            extra_roots: vec![server_ca.cert_der()],
+            bind_addr: None,
+        })
+        .await
+        .unwrap();
+
+        let mut tcp = TcpStream::connect(proxy.addr()).await.unwrap();
+        tcp.write_all(
+            format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut cbuf = [0u8; 256];
+        let _ = tcp.read(&mut cbuf).await.unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(veil_ca.cert_der()).unwrap();
+        let connector = TlsConnector::from(Arc::new(
+            ClientConfig::builder_with_provider(crate::ca::tls_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ));
+        let tls = connector
+            .connect(ServerName::try_from(host.to_string()).unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("HEAD")
+            .uri("/file.bin")
+            .header(header::HOST, host)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("4242")
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(body.is_empty());
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn parses_ports_and_normalizes_authorities() {
+        assert_eq!(
+            parse_host_port("[::1]:443", 80).unwrap(),
+            ("::1".into(), 443)
+        );
+        assert_eq!(
+            parse_host_port("Example.LOCAL.", 80).unwrap(),
+            ("example.local".into(), 80)
+        );
+        for invalid in ["foo:0", "foo:abc", "foo:77777", "user@host", ""] {
+            assert!(parse_host_port(invalid, 80).is_err());
+        }
+    }
+
+    async fn fixture_response(raw: &[u8], upstream: &'static [u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket.write_all(upstream).await;
+        });
+        let mut config = VeilConfig::default();
+        config.egress.max_body_bytes = 8;
+        config.egress.allow = vec!["fixture.local".into()];
+        config.egress.allow_uninspected_streams = false;
+        let blind = BlindEngine::from_entries(vec![crate::blind::SecretEntry {
+            env_name: "TEST".into(),
+            real_value: "test-value".into(),
+            placeholder: "__VEIL_0123456789ab__".into(),
+            source: "fixture".into(),
+            allowed_domains: vec!["fixture.local".into()],
+        }]);
+        let proxy = VeilProxy::start(ProxyOptions {
+            config,
+            blind,
+            audit: AuditLogger::in_memory("test".into()),
+            ca: Arc::new(VeilCa::generate_ephemeral().unwrap()),
+            host_overrides: HashMap::from([("fixture.local".into(), addr)]),
+            extra_roots: vec![],
+            bind_addr: None,
+        })
+        .await
+        .unwrap();
+        let mut socket = TcpStream::connect(proxy.addr()).await.unwrap();
+        socket.write_all(raw).await.unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(4), socket.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        String::from_utf8(response).unwrap()
+    }
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: fixture.local\r\nConnection: close\r\n\r\n";
+    #[tokio::test]
+    async fn rejects_oversized_chunked_upload() {
+        let response=fixture_response(b"POST / HTTP/1.1\r\nHost: fixture.local\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n9\r\n123456789\r\n0\r\n\r\n",b"").await;
+        assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+    }
+    #[tokio::test]
+    async fn scrubs_oversized_text_instead_of_skipping_inspection() {
+        let response = fixture_response(
+            GET,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Type: text/plain\r\n\r\ntest-value",
+        )
+        .await;
+        assert!(
+            response.contains("__VEIL_0123456789ab__") && !response.contains("test-value"),
+            "{response}"
+        );
+    }
+    #[tokio::test]
+    async fn rejects_opaque_responses_when_requested() {
+        let response=fixture_response(GET,b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\n\r\nabc").await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    }
+    #[tokio::test]
+    async fn http2_tunnel_injects_scrubs_and_reuses_single_connection() {
+        timeout(Duration::from_secs(8), async {
+            let server_ca = VeilCa::generate_ephemeral().unwrap();
+            let veil_ca = Arc::new(VeilCa::generate_ephemeral().unwrap());
+            let host = "h2.example.test";
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut cfg = server_ca.server_config_for_host(host).unwrap();
+            Arc::make_mut(&mut cfg).alpn_protocols = vec![b"h2".to_vec()];
+            let acceptor = TlsAcceptor::from(cfg);
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let service = service_fn(|req: Request<Incoming>| async move {
+                    assert_eq!(req.version(), http::Version::HTTP_2);
+                    assert_eq!(req.uri().host(), Some("h2.example.test"));
+                    assert_eq!(req.headers()["x-key"], "synthetic-12345");
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                        b"echo synthetic-12345",
+                    ))))
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+            let mut cfg = VeilConfig::default();
+            cfg.egress.allow = vec![host.into()];
+            let blind = BlindEngine::from_entries(vec![crate::blind::SecretEntry {
+                env_name: "H2_KEY".into(),
+                placeholder: "__VEIL_h2_test__".into(),
+                real_value: "synthetic-12345".into(),
+                allowed_domains: vec![host.into()],
+                source: "fixture".into(),
+            }]);
+            let proxy = VeilProxy::start(ProxyOptions {
+                config: cfg,
+                blind,
+                audit: AuditLogger::in_memory("h2".into()),
+                ca: veil_ca.clone(),
+                host_overrides: HashMap::from([(host.into(), addr)]),
+                extra_roots: vec![server_ca.cert_der()],
+                bind_addr: None,
+            })
+            .await
+            .unwrap();
+            let mut tcp = TcpStream::connect(proxy.addr()).await.unwrap();
+            tcp.write_all(
+                format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut buf = [0; 256];
+            let n = tcp.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+            let mut roots = RootCertStore::empty();
+            roots.add(veil_ca.cert_der()).unwrap();
+            let mut client = ClientConfig::builder_with_provider(crate::ca::tls_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            client.alpn_protocols = vec![b"h2".to_vec()];
+            let tls = TlsConnector::from(Arc::new(client))
+                .connect(ServerName::try_from(host).unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut sender, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                    .await
+                    .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            for domain in [host, "other.example.test", host] {
+                let req = Request::builder()
+                    .uri(format!("https://{domain}/test"))
+                    .header("x-key", "__VEIL_h2_test__")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                let response = sender.send_request(req).await.unwrap();
+                if domain != host {
+                    assert_eq!(response.status(), 421);
+                    continue;
+                }
+                assert_eq!(response.status(), 200);
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    "echo __VEIL_h2_test__"
+                );
+            }
+            proxy.shutdown();
+        })
+        .await
+        .unwrap();
     }
 }

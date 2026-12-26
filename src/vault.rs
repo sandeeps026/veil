@@ -24,7 +24,7 @@ mod platform {
     pub fn set(key: &str, value: &str) -> Result<()> {
         let target = to_wide(&target_name(key));
         let user = to_wide("veil");
-        let mut blob = value.as_bytes().to_vec();
+        let mut blob = zeroize::Zeroizing::new(value.as_bytes().to_vec());
 
         let cred = CREDENTIALW {
             Flags: 0,
@@ -134,6 +134,10 @@ mod platform {
 
     pub fn set(key: &str, value: &str) -> Result<()> {
         // Use `security -i` so the secret value is passed over stdin, never in argv/ps.
+        anyhow::ensure!(
+            !value.contains(['\n', '\r']),
+            "multiline credentials unsupported by this Keychain adapter"
+        );
         let escaped_val = value.replace('\\', "\\\\").replace('"', "\\\"");
         let cmd_line =
             format!("add-generic-password -U -s \"{SERVICE}\" -a \"{key}\" -w \"{escaped_val}\"\n");
@@ -149,10 +153,7 @@ mod platform {
         }
         let out = child.wait_with_output()?;
         if !out.status.success() {
-            return Err(anyhow!(
-                "macOS Keychain add-generic-password failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            return Err(anyhow!("macOS Keychain storage failed ({})", out.status));
         }
         Ok(())
     }
@@ -167,7 +168,7 @@ mod platform {
             if out.status.code() == Some(44) {
                 return Ok(None);
             }
-            return Ok(None);
+            return Err(anyhow!("macOS Keychain lookup failed ({})", out.status));
         }
         let s = String::from_utf8_lossy(&out.stdout)
             .trim_end_matches(&['\r', '\n'][..])
@@ -198,7 +199,7 @@ mod platform {
             .output()
             .map_err(|e| anyhow!("failed to invoke /usr/bin/security: {e}"))?;
         if !out.status.success() {
-            return Ok(Vec::new());
+            return Err(anyhow!("macOS Keychain listing failed ({})", out.status));
         }
         let text = String::from_utf8_lossy(&out.stdout);
         let mut keys = Vec::new();
@@ -271,9 +272,10 @@ mod platform {
         let out = Command::new("secret-tool")
             .args(["lookup", "service", SERVICE, "key", key])
             .output();
-        let Ok(out) = out else {
-            return Ok(None);
-        };
+        let out = out.map_err(|e| anyhow!("cannot run secret-tool: {e}"))?;
+        if !out.status.success() && !out.stderr.is_empty() {
+            return Err(anyhow!("Secret Service lookup failed ({})", out.status));
+        }
         if !out.status.success() || out.stdout.is_empty() {
             return Ok(None);
         }
@@ -295,9 +297,10 @@ mod platform {
         let out = Command::new("secret-tool")
             .args(["search", "--all", "service", SERVICE])
             .output();
-        let Ok(out) = out else {
-            return Ok(Vec::new());
-        };
+        let out = out.map_err(|e| anyhow!("credential service unavailable: {e}"))?;
+        if !out.status.success() && !out.stderr.is_empty() {
+            return Err(anyhow!("credential service failed ({})", out.status));
+        }
         let text = format!(
             "{}\n{}",
             String::from_utf8_lossy(&out.stdout),

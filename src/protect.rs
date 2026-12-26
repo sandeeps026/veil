@@ -6,7 +6,8 @@ const START_MARKER: &str = "# >>> veil auto-protect >>>";
 const END_MARKER: &str = "# <<< veil auto-protect <<<";
 
 pub const SUPPORTED_AGENTS: &[&str] = &[
-    "claude", "codex", "gemini", "aider", "opencode", "goose", "qwen",
+    "claude", "codex", "gemini", "aider", "opencode", "goose", "qwen", "copilot", "cline", "roo",
+    "continue", "cn",
 ];
 
 pub struct ProtectReport {
@@ -50,6 +51,40 @@ fn exists_on_path(path_var: &std::ffi::OsStr, name: &str) -> bool {
 /// Install shell wrapper functions so typing plain `claude` / `codex` / etc.
 /// runs automatically through `veil`. 100% idempotent and reversible via `veil unprotect`.
 pub fn install_wrappers(requested_agents: &[String]) -> Result<ProtectReport> {
+    set_wrappers(requested_agents, None)
+}
+
+/// The desktop installation is intentionally independent of the shell's PATH.
+pub fn enable_desktop_agents(agents: &[String]) -> Result<()> {
+    let installed = detect_installed_agents();
+    anyhow::ensure!(
+        !agents.is_empty() && agents.iter().all(|name| installed.contains(name)),
+        "choose installed agents"
+    );
+    let exe = std::env::current_exe()?;
+    let path = exe.to_str().context("Veil location must be valid UTF-8")?;
+    #[cfg(windows)]
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    anyhow::ensure!(!path.contains(['\r', '\n']), "invalid executable path");
+    set_wrappers(agents, Some(path))?;
+    Ok(())
+}
+pub fn has_wrappers() -> Result<bool> {
+    for (path, _) in shell_profile_paths() {
+        if path.try_exists()? && fs::read_to_string(path)?.contains(START_MARKER) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+fn set_wrappers(requested_agents: &[String], executable: Option<&str>) -> Result<ProtectReport> {
+    let _tx = crate::storage::lock("profiles.lock")?;
+    if executable.is_some() {
+        anyhow::ensure!(
+            !has_wrappers()?,
+            "existing Veil commands found. No changes made"
+        );
+    }
     let agents = if requested_agents.is_empty() {
         let detected = detect_installed_agents();
         if detected.is_empty() {
@@ -62,23 +97,65 @@ pub fn install_wrappers(requested_agents: &[String]) -> Result<ProtectReport> {
         requested_agents.to_vec()
     };
 
+    let mut agents = agents;
+    agents.sort();
+    agents.dedup();
+    anyhow::ensure!(
+        agents.iter().all(|name| !name.is_empty()
+            && name != "veil"
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')),
+        "invalid or recursive agent wrapper name"
+    );
     let targets = shell_profile_paths();
     let mut updated = Vec::new();
+    let mut changes = Vec::new();
 
     for (path, is_powershell) in targets {
-        let block = render_block(&agents, is_powershell);
+        let block = if let Some(path) = executable {
+            let invocation = if is_powershell {
+                format!("& '{}'", path.replace('\'', "''"))
+            } else {
+                format!("'{}'", path.replace('\'', "'\"'\"'"))
+            };
+            render_block(&agents, is_powershell).replace("{ veil ", &format!("{{ {invocation} "))
+        } else {
+            render_block(&agents, is_powershell)
+        };
+        anyhow::ensure!(
+            !path.is_symlink(),
+            "refusing a symbolic link for a shell profile"
+        );
         let existing = if path.is_file() {
             fs::read_to_string(&path)
                 .with_context(|| format!("failed to read profile {}", path.display()))?
         } else {
             String::new()
         };
+        anyhow::ensure!(
+            existing.matches(START_MARKER).count() == existing.matches(END_MARKER).count()
+                && existing.matches(START_MARKER).count() <= 1,
+            "ambiguous Veil wrapper in {}, file left unchanged",
+            path.display()
+        );
         let next = upsert_fenced_block(&existing, &block);
+        changes.push((path, existing, next));
+    }
+    for (path, existing, next) in changes {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create dir {}", parent.display()))?;
         }
-        fs::write(&path, next)
+        anyhow::ensure!(
+            if path.try_exists()? {
+                fs::read_to_string(&path)? == existing
+            } else {
+                existing.is_empty()
+            },
+            "profile changed during setup"
+        );
+        crate::storage::replace(&path, next.as_bytes())
             .with_context(|| format!("failed to write profile {}", path.display()))?;
         updated.push(path);
     }
@@ -91,6 +168,7 @@ pub fn install_wrappers(requested_agents: &[String]) -> Result<ProtectReport> {
 
 /// Remove the `veil auto-protect` block cleanly from shell profiles.
 pub fn remove_wrappers() -> Result<Vec<PathBuf>> {
+    let _tx = crate::storage::lock("profiles.lock")?;
     let mut modified = Vec::new();
     for (path, _) in shell_profile_paths() {
         if !path.is_file() {
@@ -99,7 +177,7 @@ pub fn remove_wrappers() -> Result<Vec<PathBuf>> {
         let existing = fs::read_to_string(&path)?;
         let (next, changed) = remove_fenced_block(&existing);
         if changed {
-            fs::write(&path, next)?;
+            crate::storage::replace(&path, next.as_bytes())?;
             modified.push(path);
         }
     }
@@ -167,12 +245,18 @@ pub fn render_block(agents: &[String], is_powershell: bool) -> String {
 
 pub fn upsert_fenced_block(existing: &str, block: &str) -> String {
     let (without, _) = remove_fenced_block(existing);
-    let trimmed = without.trim_end();
-    if trimmed.is_empty() {
-        format!("{block}\n")
+    let eol = if existing.contains("\r\n") {
+        "\r\n"
     } else {
-        format!("{trimmed}\n\n{block}\n")
-    }
+        "\n"
+    };
+    let sep = if without.is_empty() || without.ends_with('\n') {
+        ""
+    } else {
+        eol
+    };
+    let block = block.replace('\n', eol);
+    format!("{without}{sep}{block}{eol}")
 }
 
 pub fn remove_fenced_block(existing: &str) -> (String, bool) {
@@ -188,15 +272,7 @@ pub fn remove_fenced_block(existing: &str) -> (String, bool) {
     } else if existing[end..].starts_with('\n') {
         end += 1;
     }
-    let before = existing[..start].trim_end_matches(['\r', '\n']);
-    let after = existing[end..].trim_start_matches(['\r', '\n']);
-    let combined = match (before.is_empty(), after.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => after.to_string(),
-        (false, true) => format!("{before}\n"),
-        (false, false) => format!("{before}\n\n{after}"),
-    };
-    (combined, true)
+    (format!("{}{}", &existing[..start], &existing[end..]), true)
 }
 
 #[cfg(test)]

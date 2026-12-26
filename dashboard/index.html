@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Veil | Local dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body>
+<header><div class="wrap bar"><strong class="brand"><svg width="33" height="36" viewBox="0 0 32 36" aria-hidden="true"><path fill="currentColor" d="M2 6 16 1l14 5v10q0 11-14 19Q2 27 2 16Z"/><path fill="white" d="M7 10h5l4 10 5-13h5L18 26h-4Z"/></svg>Veil</strong>
+<nav aria-label="Dashboard"><button aria-current="page" data-view="overview">Overview</button><button data-view="access">Access</button><button data-view="setup">Settings</button></nav>
+<div class="tools"><span id="live" role="status">Connecting</span><button id="theme" aria-label="Toggle light and dark theme" title="Switch theme">&#9680;</button></div></div></header>
+<main class="wrap">
+<div id="message" role="status" hidden></div>
+<section id="welcome" aria-labelledby="wizardTitle" hidden>
+<article class="wizard">
+<div class="bar"><span id="stepLabel">Step 1 of 3</span><button id="later">Skip setup</button></div>
+<progress id="stepProgress" value="1" max="3" aria-label="Setup progress"></progress>
+<div class="wizardBody">
+<svg id="shield" width="92" height="94" viewBox="0 0 92 94" aria-hidden="true">
+<circle cx="46" cy="47" r="45" fill="currentColor" opacity=".08"/>
+<path fill="currentColor" d="M46 10 76 21V43Q76 67 46 84 16 67 16 43V21Z"/>
+<path d="M32 45 42 55 61 34" fill="none" stroke="white" stroke-linecap="round" stroke-linejoin="round" stroke-width="6"/>
+</svg>
+<h1 id="wizardTitle" tabindex="-1">Welcome to Veil</h1>
+<p id="wizardIntro">Veil helps keep passwords and API keys out of AI coding tools. Start with five offline checks using a sample key.</p>
+<div id="wizardContent"></div>
+<p id="wizardNote" role="status"></p>
+</div>
+<div class="bar wizardFooter"><button id="previous" hidden>Back</button><button id="next" class="primary">Run offline checks</button></div>
+</article></section>
+<section id="overview">
+<div class="bar heading"><div><h1>Overview</h1><p id="summary">Reading local session data...</p></div><div class="buttons"><button id="replay">Guided setup</button><button class="primary" data-action="verify">Run offline check</button></div></div>
+<div class="stats">
+<article>Active sessions<b id="active">-</b></article><article>Requests allowed<b id="allowed">-</b></article><article>Blocked events<b id="blocked">-</b></article><article>Responses scrubbed<b id="scrubbed">-</b></article></div>
+<div class="grid">
+<article class="feed"><div class="bar"><h2>Network activity</h2><select aria-label="Filter network activity" id="filter"><option value="all">All traffic</option><option value="blocked">Blocked only</option></select></div>
+<p id="window"></p>
+<div id="trend" hidden>
+<div class="bar"><strong>Last 15 minutes</strong><span><i></i>Allowed <i></i>Blocked</span></div>
+<svg id="bars" role="img" viewBox="0 0 450 58" preserveAspectRatio="none"></svg>
+<div class="bar"><span>15 min ago</span><span>Now</span></div>
+</div>
+<div class="table"><table><thead><tr><th>Time</th><th>Destination</th><th>Event</th></tr></thead><tbody id="events"></tbody></table></div>
+<div id="empty" class="empty"><strong>No traffic to show</strong><p>Start an agent with <code>veil run -- &lt;agent&gt;</code> to see requests here.</p></div></article>
+<aside><article><h2>Running agents</h2><div id="sessions"></div></article>
+<article><h2>Local services</h2><dl><dt>Shared proxy</dt><dd id="proxy">-</dd><dt>Root CA</dt><dd id="trust">-</dd><dt>Pending recovery</dt><dd id="pending">-</dd></dl><button data-view="setup">Manage services &#8594;</button></article></aside>
+</div></section>
+<section id="access" hidden><h1>Access</h1><p>Temporary grants apply across proxies that opt in. Existing deny rules and secret bindings still apply.</p>
+<div class="grid"><article><h2>Temporary host access</h2>
+<p>Use <code>veil run --live-grants -- &lt;agent&gt;</code> or enable <code>egress.temporary_grants</code> in the proxy configuration.</p>
+<form><label>Host<input name="host" spellcheck="false" autocapitalize="none" placeholder="api.example.com" required maxlength="253" autocomplete="off"></label><label>Duration<select name="minutes"><option value="5">5 minutes</option><option selected value="15">15 minutes</option><option value="60">1 hour</option></select></label><button class="primary">Allow</button></form>
+<div id="grants"></div></article>
+<aside><article><h2>Project settings</h2><dl><dt>Configured mode</dt><dd id="mode"></dd><dt>Temporary grants</dt><dd id="optin"></dd><dt>Local policy file</dt><dd id="team"></dd></dl></article>
+<article><h2>Configured secrets</h2><p>Names only</p><div id="keys"></div></article></aside></div></section>
+<section id="setup" hidden><h1>Settings</h1><p>Changes here affect this user account. Close editors before changing their proxy settings.</p>
+<div class="grid"><div>
+<article><h2>Editor integration</h2><div id="editors"></div><div class="buttons"><button class="primary" data-action="enable">Enable for installed editors</button><button data-action="disable">Restore settings</button></div></article>
+<article><h2>Shared proxy</h2><p id="address"></p><div class="buttons"><button data-action="start">Start proxy</button><button data-action="stop">Stop proxy</button></div></article>
+<article><h2>Root certificate</h2><p id="certificate"></p><div class="buttons"><button data-action="ca">Initialize</button><button data-action="trust">Install trust</button><button data-action="renew">Renew CA</button><button data-action="untrust">Remove CA</button></div></article></div>
+<aside><article><h2>Terminal agents</h2><p id="shellStatus"></p><div class="buttons"><button id="shellSetup">Guided setup</button><button data-action="shell_off">Remove Veil commands</button></div></article><article><h2>File recovery</h2><p id="recovery"></p><p>Check for conflicts before restoring interrupted sessions. Edited files are preserved.</p><div class="buttons"><button data-action="preview">Check files</button><button data-action="restore">Restore files</button></div></article>
+<article><h2>Blocked events</h2><label><input type="checkbox" id="notify"> Notify me while this tab is open</label></article></aside>
+</div></section>
+<footer class="bar"><span id="version">Veil</span><span>Local dashboard &middot; 127.0.0.1</span></footer>
+</main></body></html>

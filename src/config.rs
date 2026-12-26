@@ -34,6 +34,7 @@ pub const DEFAULT_DENY_ENV_PATTERNS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VeilConfig {
     #[serde(default)]
     pub sandbox: SandboxConfig,
@@ -41,13 +42,16 @@ pub struct VeilConfig {
     pub egress: EgressConfig,
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretRule>,
-    #[serde(default)]
+    #[serde(default = "default_env_files")]
     pub env_files: Vec<PathBuf>,
     #[serde(default)]
     pub audit: AuditConfig,
+    #[serde(default)]
+    pub agents: BTreeMap<String, crate::control::AgentPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxConfig {
     /// "job" | "low-il" | "appcontainer" | "none"
     #[serde(default = "default_sandbox_mode")]
@@ -70,6 +74,8 @@ pub struct SandboxConfig {
     /// Extra `.env` key names that should never be blinded or masked.
     #[serde(default)]
     pub public_keys: Vec<String>,
+    #[serde(default)]
+    pub sensitive_prefixes: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -90,15 +96,29 @@ impl Default for SandboxConfig {
             mask_env: true,
             mask_all_env_keys: false,
             public_keys: Vec::new(),
+            sensitive_prefixes: vec![],
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EgressConfig {
     /// When false (default), hosts not in `allow` or any secret rule are blocked (403).
     #[serde(default)]
     pub allow_all: bool,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub temporary_grants: bool,
+    #[serde(default)]
+    pub vault_refresh_secs: u64,
+    #[serde(skip)]
+    pub ceiling: Option<Vec<String>>,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_connections")]
+    pub max_connections: usize,
     #[serde(default = "default_egress_allow")]
     pub allow: Vec<String>,
     #[serde(default)]
@@ -110,12 +130,21 @@ pub struct EgressConfig {
     /// Maximum request/response body size inspected in memory (bytes).
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+    /// Opaque binary, compressed and upgraded streams cannot be inspected.
+    #[serde(default = "default_true")]
+    pub allow_uninspected_streams: bool,
 }
 
 fn default_egress_allow() -> Vec<String> {
     DEFAULT_ALLOWLIST.iter().map(|s| s.to_string()).collect()
 }
 
+fn default_timeout() -> u64 {
+    30
+}
+fn default_connections() -> usize {
+    128
+}
 fn default_max_body_bytes() -> usize {
     10 * 1024 * 1024
 }
@@ -124,15 +153,23 @@ impl Default for EgressConfig {
     fn default() -> Self {
         Self {
             allow_all: false,
+            offline: false,
+            temporary_grants: false,
+            vault_refresh_secs: 0,
+            ceiling: None,
+            timeout_secs: default_timeout(),
+            max_connections: default_connections(),
             allow: default_egress_allow(),
             deny: Vec::new(),
             passthrough: Vec::new(),
             max_body_bytes: default_max_body_bytes(),
+            allow_uninspected_streams: true,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SecretRule {
     /// Domains allowed to receive the real value of this secret (e.g. ["api.stripe.com"]).
     #[serde(default)]
@@ -143,19 +180,24 @@ pub struct SecretRule {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditConfig {
     #[serde(default)]
     pub path: Option<PathBuf>,
 }
 
+fn default_env_files() -> Vec<PathBuf> {
+    vec![PathBuf::from(".env")]
+}
 impl Default for VeilConfig {
     fn default() -> Self {
         Self {
             sandbox: SandboxConfig::default(),
             egress: EgressConfig::default(),
             secrets: BTreeMap::new(),
-            env_files: vec![PathBuf::from(".env")],
+            env_files: default_env_files(),
             audit: AuditConfig::default(),
+            agents: BTreeMap::new(),
         }
     }
 }
@@ -165,14 +207,18 @@ impl VeilConfig {
         let mut dir = Some(start_dir);
         while let Some(current) = dir {
             let candidate = current.join("veil.toml");
-            if candidate.is_file() {
-                let raw = std::fs::read_to_string(&candidate)
-                    .with_context(|| format!("failed to read {}", candidate.display()))?;
-                let cfg: VeilConfig = toml::from_str(&raw)
-                    .with_context(|| format!("failed to parse {}", candidate.display()))?;
+            if candidate.try_exists()? {
+                let cfg = Self::load_file(&candidate)?;
                 return Ok((cfg, Some(candidate)));
             }
             dir = current.parent();
+        }
+        // Fall back to global user config at ~/.veil/veil.toml if present.
+        let global = default_veil_home().join("veil.toml");
+        if global.try_exists()? {
+            let cfg = Self::load_file(&global)?;
+            // The global file supplies defaults for the current project.
+            return Ok((cfg, None));
         }
         Ok((Self::default(), None))
     }
@@ -180,8 +226,90 @@ impl VeilConfig {
     pub fn load_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let cfg: VeilConfig =
-            toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
+        let mut doc: toml::Value = toml::from_str(&raw).map_err(|e: toml::de::Error| {
+            anyhow::anyhow!(
+                "invalid TOML in {} at byte {:?}: {}",
+                path.display(),
+                e.span().map(|p| p.start),
+                e.message()
+            )
+        })?;
+        // Older versions of init accidentally wrote env_files inside [sandbox].
+        if let Some(old) = doc
+            .get_mut("sandbox")
+            .and_then(|v| v.as_table_mut())
+            .and_then(|t| t.remove("env_files"))
+        {
+            anyhow::ensure!(
+                doc.get("env_files").is_none(),
+                "env_files defined both at root and in [sandbox]"
+            );
+            doc.as_table_mut()
+                .context("expected configuration table")?
+                .insert("env_files".into(), old);
+        }
+        let mut cfg: Self = doc
+            .try_into()
+            .with_context(|| format!("invalid configuration in {}", path.display()))?;
+        if let Some(log) = cfg.audit.path.as_mut() {
+            if log.is_relative() {
+                *log = path.parent().unwrap_or(Path::new(".")).join(&*log);
+            }
+        }
+        crate::sandbox::SandboxMode::parse(&cfg.sandbox.mode)?;
+        anyhow::ensure!(
+            cfg.egress.max_body_bytes > 0,
+            "egress.max_body_bytes must be positive"
+        );
+        anyhow::ensure!(
+            cfg.sandbox.max_memory_mb != Some(0) && cfg.sandbox.max_processes != Some(0),
+            "resource limits must be positive"
+        );
+        anyhow::ensure!(
+            (1..=3600).contains(&cfg.egress.timeout_secs)
+                && (1..=4096).contains(&cfg.egress.max_connections),
+            "timeout_secs must be 1..3600 and max_connections 1..4096"
+        );
+        anyhow::ensure!(
+            cfg.sandbox
+                .sensitive_prefixes
+                .iter()
+                .all(|p| !p.trim().is_empty()),
+            "empty sensitive prefix"
+        );
+        anyhow::ensure!(
+            cfg.egress.vault_refresh_secs <= 86400,
+            "vault_refresh_secs must be at most 86400"
+        );
+        for (name, p) in &cfg.agents {
+            anyhow::ensure!(
+                name == &crate::control::agent_name(name) && !name.is_empty(),
+                "use a lowercase executable name without extension for agent rules"
+            );
+            if let Some(mode) = &p.mode {
+                crate::sandbox::SandboxMode::parse(mode)?;
+            }
+        }
+        for (key, rule) in &cfg.secrets {
+            anyhow::ensure!(
+                !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "invalid secret name"
+            );
+            anyhow::ensure!(
+                !cfg.sandbox
+                    .public_keys
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(key)),
+                "{key} is listed as both public and secret"
+            );
+            anyhow::ensure!(
+                matches!(
+                    rule.source.as_deref(),
+                    None | Some("env" | "dotenv" | "vault")
+                ),
+                "invalid source for {key}"
+            );
+        }
         Ok(cfg)
     }
 
@@ -210,7 +338,10 @@ impl VeilConfig {
         {
             return false;
         }
-        if self.secrets.contains_key(key) || self.sandbox.mask_all_env_keys {
+        if self.secrets.contains_key(key)
+            || self.sandbox.mask_all_env_keys
+            || self.custom_sensitive(key)
+        {
             return true;
         }
         if is_common_public_key(key) {
@@ -221,8 +352,14 @@ impl VeilConfig {
             || looks_sensitive_value(value)
     }
 
+    pub fn custom_sensitive(&self, key: &str) -> bool {
+        self.sandbox.sensitive_prefixes.iter().any(|p| {
+            key.get(..p.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(p))
+        })
+    }
     pub fn is_passthrough_host(&self, host: &str) -> bool {
-        let host_clean = strip_port(host).to_ascii_lowercase();
+        let host_clean = strip_port(host).trim_end_matches('.').to_ascii_lowercase();
         self.egress
             .passthrough
             .iter()
@@ -230,12 +367,21 @@ impl VeilConfig {
     }
 
     pub fn is_host_allowed(&self, host: &str) -> bool {
-        let host_clean = strip_port(host).to_ascii_lowercase();
+        let host_clean = strip_port(host).trim_end_matches('.').to_ascii_lowercase();
         if self
             .egress
             .deny
             .iter()
             .any(|pat| domain_matches(&host_clean, pat))
+        {
+            return false;
+        }
+        if self.egress.offline
+            || self
+                .egress
+                .ceiling
+                .as_ref()
+                .is_some_and(|patterns| !patterns.iter().any(|p| domain_matches(&host_clean, p)))
         {
             return false;
         }
@@ -257,7 +403,8 @@ impl VeilConfig {
             rule.domains
                 .iter()
                 .any(|pat| domain_matches(&host_clean, pat))
-        })
+        }) || (self.egress.temporary_grants
+            && crate::control::grants().is_ok_and(|g| g.contains_key(&host_clean)))
     }
 }
 
@@ -282,8 +429,8 @@ pub fn strip_port(host: &str) -> &str {
 /// Matches exact hostname (case-insensitive) or `*.example.com` wildcard (matches subdomains only,
 /// or `**.example.com` / exact root when specified separately).
 pub fn domain_matches(host: &str, pattern: &str) -> bool {
-    let h = strip_port(host).to_ascii_lowercase();
-    let p = pattern.trim().to_ascii_lowercase();
+    let h = strip_port(host).trim_end_matches('.').to_ascii_lowercase();
+    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
     if p.is_empty() {
         return false;
     }
@@ -297,9 +444,11 @@ pub fn domain_matches(host: &str, pattern: &str) -> bool {
 }
 
 /// Parse a `.env` file into ordered `(KEY, VALUE)` pairs.
-/// Handles comments, optional `export ` prefix, single/double quotes, and inline spaces.
+/// Handles UTF-8 BOM (common on Windows), comments, optional `export ` prefix,
+/// single/double quotes (including quotes followed by inline ` # comment`), and escapes.
 pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -314,13 +463,21 @@ pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
             continue;
         }
         let val = val.trim();
-        let unquoted = if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
-            val[1..val.len() - 1]
-                .replace("\\n", "\n")
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\")
-        } else if val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'') {
-            val[1..val.len() - 1].to_string()
+        let unquoted = if let Some(inner) = val.strip_prefix('"') {
+            if let Some(close_idx) = find_closing_quote_idx(inner, '"') {
+                inner[..close_idx]
+                    .replace("\\n", "\n")
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\")
+            } else {
+                val.to_string()
+            }
+        } else if let Some(inner) = val.strip_prefix('\'') {
+            if let Some(close_idx) = inner.find('\'') {
+                inner[..close_idx].to_string()
+            } else {
+                val.to_string()
+            }
         } else {
             // Strip trailing inline comment preceded by whitespace.
             match val.find(" #") {
@@ -331,6 +488,24 @@ pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
         out.push((key.to_string(), unquoted));
     }
     out
+}
+
+fn find_closing_quote_idx(s: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Merge user's existing `NO_PROXY` entries with required local bypasses so local dev servers
@@ -497,6 +672,25 @@ pub fn agent_preset_for_command(program: &str) -> Option<AgentPreset> {
             ],
             passthrough_hosts: &[],
         }),
+        "copilot" | "github-copilot" => Some(AgentPreset {
+            name: "copilot",
+            allow_hosts: &["github.com", "api.github.com", "*.githubcopilot.com"],
+            passthrough_hosts: &[],
+        }),
+        "cline" | "roo" | "roo-code" | "continue" | "cn" => Some(AgentPreset {
+            name: match name {
+                "cline" => "cline",
+                "continue" | "cn" => "continue",
+                _ => "roo",
+            },
+            allow_hosts: &[
+                "api.anthropic.com",
+                "api.openai.com",
+                "openrouter.ai",
+                "generativelanguage.googleapis.com",
+            ],
+            passthrough_hosts: &[],
+        }),
         "antigravity" => Some(AgentPreset {
             name: "antigravity",
             allow_hosts: &[
@@ -526,6 +720,10 @@ pub fn all_preset_hosts() -> (Vec<String>, Vec<String>) {
         "windsurf",
         "vscode",
         "antigravity",
+        "copilot",
+        "continue",
+        "cline",
+        "roo",
     ] {
         if let Some(preset) = agent_preset_for_command(name) {
             for h in preset.allow_hosts {
@@ -668,9 +866,15 @@ pub fn looks_sensitive_env_name(name: &str) -> bool {
         .any(|m| upper.ends_with(m) || upper.contains(m))
 }
 
+#[cfg(test)]
 pub fn default_veil_home() -> PathBuf {
-    if let Some(dir) = std::env::var_os("VEIL_HOME") {
-        return PathBuf::from(dir);
+    thread_local! {static ROOT:PathBuf=std::env::temp_dir().join(format!("veil-test-{:032x}",rand::random::<u128>()));}
+    ROOT.with(Clone::clone)
+}
+#[cfg(not(test))]
+pub fn default_veil_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("VEIL_HOME").filter(|v| !v.is_empty()) {
+        return std::path::absolute(&dir).unwrap_or_else(|_| PathBuf::from(dir));
     }
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         return PathBuf::from(home).join(".veil");
@@ -683,6 +887,9 @@ pub fn generate_starter_toml(detected_keys: &[String]) -> String {
         "# veil.toml — Credential-blinding sandbox & domain-locked egress proxy config\n\
          # Secret VALUES are never stored here. Only variable names & allowed domains.\n\
          \n\
+         # Dotenv files whose keys are automatically blinded inside the child process.\n\
+         env_files = [\".env\"]\n\
+         \n\
          [sandbox]\n\
          # Windows modes: \"job\" (default, safe anywhere), \"low-il\", \"appcontainer\", \"none\"\n\
          mode = \"job\"\n\
@@ -691,9 +898,6 @@ pub fn generate_starter_toml(detected_keys: &[String]) -> String {
          # public_keys = [\"PUBLIC_API_BASE\"]\n\
          # max_memory_mb = 2048\n\
          # max_processes = 64\n\
-         \n\
-         # Dotenv files whose keys are automatically blinded inside the child process.\n\
-         env_files = [\".env\"]\n\
          \n\
          [egress]\n\
          # Deny-by-default: outbound hosts not listed here (or in [secrets.*.domains]) are blocked.\n\
@@ -727,7 +931,10 @@ pub fn generate_starter_toml(detected_keys: &[String]) -> String {
                 .map(|d| format!("\"{d}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
-            s.push_str(&format!("[secrets.{key}]\n"));
+            s.push_str(&format!(
+                "[secrets.{}]\n",
+                toml::Value::String(key.to_string())
+            ));
             s.push_str(&format!("domains = [{dom_list}]\n\n"));
         }
     }
@@ -767,6 +974,16 @@ EMPTY=
         assert_eq!(parsed[1], ("SIMPLE".into(), "hello".into()));
         assert_eq!(parsed[2], ("SINGLE".into(), "literal $val".into()));
         assert_eq!(parsed[3], ("EMPTY".into(), "".into()));
+    }
+
+    #[test]
+    fn test_parse_dotenv_bom_and_quoted_inline_comment() {
+        let input = "\u{feff}STRIPE_KEY=\"sk_live_abc123\" # live key\r\n\
+                     OTHER='val_xyz' # single note\r\n";
+        let parsed = parse_dotenv(input);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], ("STRIPE_KEY".into(), "sk_live_abc123".into()));
+        assert_eq!(parsed[1], ("OTHER".into(), "val_xyz".into()));
     }
 
     #[test]
