@@ -38,18 +38,21 @@ fn shortcut(target: &Path, link: &Path) -> io::Result<()> {
     let ps = directory("SystemRoot")?.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let script = r#"
 $ErrorActionPreference='Stop'
+$expected = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $env:VEIL_DESKTOP_TARGET).ProviderPath)
 $shell = New-Object -ComObject WScript.Shell
 if (!(Test-Path -LiteralPath $env:VEIL_DESKTOP_LINK)) {
 $link = $shell.CreateShortcut($env:VEIL_DESKTOP_LINK)
-$link.TargetPath = $env:VEIL_DESKTOP_TARGET
+$link.TargetPath = $expected
 $link.Arguments = 'dashboard --tray'
-$link.WorkingDirectory = [IO.Path]::GetDirectoryName($env:VEIL_DESKTOP_TARGET)
+$link.WorkingDirectory = [IO.Path]::GetDirectoryName($expected)
 $link.WindowStyle = 7
 $link.Description = 'Open the Veil dashboard'
 $link.Save()
 }
 $check = $shell.CreateShortcut($env:VEIL_DESKTOP_LINK)
-if ($check.TargetPath -ne $env:VEIL_DESKTOP_TARGET -or $check.Arguments -ne 'dashboard --tray') {exit 1}
+if ([string]::IsNullOrWhiteSpace($check.TargetPath) -or !(Test-Path -LiteralPath $check.TargetPath)) {exit 1}
+$actual = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $check.TargetPath).ProviderPath)
+if (![string]::Equals($actual, $expected, [StringComparison]::OrdinalIgnoreCase) -or $check.Arguments -ne 'dashboard --tray') {exit 1}
 "#;
     let ok = Command::new(ps)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -150,5 +153,33 @@ mod tests {
         fs::remove_dir(menu).unwrap();
         fs::remove_dir(app).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn install_handles_windows_short_path() {
+        let dir = env::temp_dir().join(format!("VeilLongRunnerNameTest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let ps = directory("SystemRoot")
+            .unwrap()
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let out = Command::new(ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:VEIL_TEST_DIR).ShortPath",
+            ])
+            .env("VEIL_TEST_DIR", &dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let short_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        let app = short_dir.join("Veil Desktop");
+        let menu = short_dir.join("Start Menu");
+        let target = install(&app, &menu).unwrap();
+        assert_eq!(fs::read(&target).unwrap().as_slice().len(), EXE.len());
+        assert_eq!(install(&app, &menu).unwrap(), target);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
