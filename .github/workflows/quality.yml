@@ -43,7 +43,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install playwright==1.55.0
+      - run: python -m pip install playwright==1.66.1
       - run: python -m playwright install --with-deps chromium
       - run: python scripts/check-browser.py target/debug/veil
       - uses: actions/upload-artifact@v4
